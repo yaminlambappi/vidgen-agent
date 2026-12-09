@@ -1,44 +1,76 @@
-"""Sci-fi film agent over HTTP. POST /generate runs the same single path as cli.py."""
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+"""Authenticated asynchronous promotional video API."""
+from hmac import compare_digest
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID, uuid4
 
-from vidgen.cli import CostGuardTripped, generate
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
 from vidgen.config import settings
-from vidgen.scifi.scifi_planner import MAX_SECONDS, MIN_SECONDS, PlanError
-from vidgen.utils.media import IntegrityError, QualityError
+from vidgen.promo.brief import Brief, api_asset_reference
+from vidgen.promo.jobs import backend
 
-app = FastAPI(title="Sci-Fi Film Agent", version="5.0.0")
+app = FastAPI(title="Promotional Video Agent", version="6.0.0")
+bearer = HTTPBearer(auto_error=False)
 
 
-class GenerateRequest(BaseModel):
-    premise: str = Field(..., min_length=3, max_length=4000)
-    duration_seconds: int | None = Field(None, ge=MIN_SECONDS, le=MAX_SECONDS, multiple_of=5)
-    seed: int | None = None
+def authenticate(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> None:
+    key = settings.VIDGEN_API_KEY
+    if not key:
+        raise HTTPException(503, "API authentication is not configured")
+    if credentials is None or not compare_digest(credentials.credentials.encode(), key.encode()):
+        raise HTTPException(401, "Invalid bearer token", headers={"WWW-Authenticate": "Bearer"})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": [
+        {name: failure[name] for name in ("loc", "msg", "type")} for failure in exc.errors()
+    ]})
 
 
 @app.get("/health")
 def health():
-    return {
-        "status": "healthy",
-        "service": "Sci-Fi Film Agent",
-        "film_mode": settings.FILM_MODE,
-        "allow_real_generation": settings.ALLOW_REAL_GENERATION,
-        "veo_model": settings.VEO_MODEL,
-        "gemini_model": settings.GEMINI_MODEL,
-        "frame": settings.SCIFI_FRAME,
-        "resolution": f"{settings.WIDTH}x{settings.HEIGHT}",
-        "fps": settings.FPS,
-    }
+    return {"status": "healthy", "mode": "production" if settings.is_production else "simulation"}
 
 
-@app.post("/generate")
-def generate_film(payload: GenerateRequest):
+@app.post("/generate", status_code=202, dependencies=[Depends(authenticate)])
+def start_job(brief: Brief, response: Response):
+    values = (brief.logo, *brief.images, *brief.clips)
+    if not all(map(api_asset_reference, values)):
+        raise HTTPException(422, "Media must be base64 data URLs or gs://<configured-bucket>/inputs/ URIs")
+    if sum(map(len, values)) > 18 * 1024 * 1024:
+        raise HTTPException(413, "Inline media exceeds 18 MiB. Use GCS input URIs for larger briefs.")
+    job_id = str(uuid4())
     try:
-        result = generate(payload.premise, duration=payload.duration_seconds, seed=payload.seed)
-    except (PlanError, QualityError, IntegrityError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except CostGuardTripped as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+        jobs = backend()
+        admitted = jobs.admit()
+        if admitted:
+            jobs.submit(job_id, brief)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)[:500]) from exc
-    return result.model_dump()
+        raise HTTPException(503, "Job submission is unavailable") from exc
+    if not admitted:
+        raise HTTPException(429, "Submission rate or queue limit reached", headers={"Retry-After": "60"})
+    response.headers["Location"] = f"/jobs/{job_id}"
+    return {"job_id": job_id, "status": "queued", "status_url": f"/jobs/{job_id}"}
+
+
+@app.get("/jobs/{job_id}", dependencies=[Depends(authenticate)])
+def job_status(job_id: UUID):
+    state = backend().status(str(job_id))
+    if state is None:
+        raise HTTPException(404, "Job not found")
+    return {"job_id": str(job_id), **state}
+
+
+@app.get("/jobs/{job_id}/files/{name}", dependencies=[Depends(authenticate)])
+def download(job_id: UUID, name: str):
+    jobs = backend()
+    state = jobs.status(str(job_id))
+    path = jobs.local_file(str(job_id), name, state)
+    if path is None or not Path(path).is_file():
+        raise HTTPException(404, "Artifact not found")
+    return FileResponse(path, filename=name)

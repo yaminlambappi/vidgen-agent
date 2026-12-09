@@ -465,13 +465,13 @@ class TestGuards(unittest.TestCase):
 class TestApi(unittest.TestCase):
     def test_generate_route_passes_premise_duration_and_seed(self):
         from fastapi.testclient import TestClient
-        import main
+        from vidgen.scifi import legacy_api as main
 
         class _Result:
             def model_dump(self):
                 return {"job_id": "job", "duration_seconds": 45}
 
-        with patch("main.generate", return_value=_Result()) as run_film:
+        with patch("vidgen.scifi.legacy_api.generate", return_value=_Result()) as run_film:
             client = TestClient(main.app)
             response = client.post("/generate", json={"premise": "A ring wakes.", "duration_seconds": 45, "seed": 3})
         self.assertEqual(response.status_code, 200)
@@ -479,7 +479,7 @@ class TestApi(unittest.TestCase):
 
     def test_bad_requests_are_rejected(self):
         from fastapi.testclient import TestClient
-        import main
+        from vidgen.scifi import legacy_api as main
 
         client = TestClient(main.app)
         self.assertEqual(client.post("/generate", json={"premise": "no"}).status_code, 422)
