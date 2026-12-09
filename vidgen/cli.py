@@ -413,6 +413,10 @@ def result_json(result: FilmResult) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("promo", "--help", "-h"):
+        from vidgen.promo.cli import main as promo_main
+        return promo_main(argv[1:] if argv and argv[0] == "promo" else argv or ["--help"])
     parser = argparse.ArgumentParser(description="Sci-fi short film agent: one premise in, one widescreen film out")
     parser.add_argument("--premise", required=True, help="The high-concept premise for the film")
     parser.add_argument("--duration", type=int, default=settings.SCIFI_DURATION, help="30 to 60 seconds, in 5-second steps")
