@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import time
 from pathlib import Path
 
 from vidgen.config import settings
 from vidgen.promo.budget import Budget, BudgetExhausted
+from vidgen.utils.retry import RateLimitExhausted
 
 from . import board, media
 from .schema import (
@@ -226,6 +228,30 @@ def _ensure_treatment(state: dict) -> Treatment:
     return treatment
 
 
+def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, operation: str, sleep_fn=time.sleep) -> None:
+    """Retry a still through a Vertex 429. Existing files are left untouched by the caller."""
+    from .providers import generate_keyframe
+
+    print(f"[keyframe] {operation}", flush=True)
+    last: RateLimitExhausted | None = None
+    for wait in (0, 20, 45, 90, 120):
+        if wait:
+            print(f"[keyframe] {operation} rate limited, waiting {wait}s", flush=True)
+            sleep_fn(wait)
+        try:
+            generate_keyframe(gemini, budget, model, prompt, dest, operation)
+        except BudgetExhausted as exc:
+            raise CinematicError(f"hard stop during keyframes: {exc}") from exc
+        except RateLimitExhausted as exc:
+            last = exc
+            continue
+        gap = float(settings.CINEMATIC_IMAGE_GAP_SECONDS)
+        if gap > 0:
+            sleep_fn(gap)
+        return
+    raise CinematicError(f"{operation} stayed rate limited: {last}") from last
+
+
 def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> None:
     if state.get("keyframes"):
         return
@@ -233,7 +259,7 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
     model = state["image_model"]
     gemini = None
     if real:
-        from .providers import choose_image_model, client, generate_keyframe, list_model_names
+        from .providers import choose_image_model, client, list_model_names
         gemini = client(settings.PROMO_GEMINI_LOCATION)
         try:
             model = choose_image_model(list_model_names(gemini))
@@ -250,11 +276,10 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
             dest = out / relative
             if not dest.is_file() or dest.stat().st_size == 0:
                 if real:
-                    try:
-                        generate_keyframe(gemini, budget, model, image_prompt(treatment, shot, candidate),
-                                          dest, f"keyframe/{shot.index}/{candidate}")
-                    except BudgetExhausted as exc:
-                        raise CinematicError(f"hard stop during keyframes: {exc}") from exc
+                    _paid_keyframe(
+                        gemini, budget, model, image_prompt(treatment, shot, candidate), dest,
+                        f"keyframe/{shot.index}/{candidate}",
+                    )
                 else:
                     media.paint_still(dest, shot.index, candidate, (shot.focal_x, shot.focal_y))
             measured.append({"index": candidate, "src": relative, **media.measure_still(dest)})
@@ -304,16 +329,27 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
                     used_mode = mode if mode != "extend" or extend else "image_to_video"
                     try:
                         from .providers import render_veo_take
-                        remote_uri = render_veo_take(
-                            veo, storage, budget,
-                            prompt=motion_prompt(treatment, shot, take_index, used_mode),
-                            dest=dest,
-                            remote=f"gs://{settings.GCS_BUCKET}/cinematic/{out.name}/{shot.index}-{take_index}/",
-                            shot_id=f"cine-{shot.index}-{take_index}",
-                            seed=seed, first=str(first),
-                            last=str(last_path) if used_mode == "first_last" and last_path else None,
-                            extend=extend,
-                        )
+                        remote_uri = None
+                        for wait in (0, 30, 60, 120):
+                            if wait:
+                                print(f"[veo] shot {shot.index} take {take_index} rate limited, waiting {wait}s", flush=True)
+                                time.sleep(wait)
+                            try:
+                                remote_uri = render_veo_take(
+                                    veo, storage, budget,
+                                    prompt=motion_prompt(treatment, shot, take_index, used_mode),
+                                    dest=dest,
+                                    remote=f"gs://{settings.GCS_BUCKET}/cinematic/{out.name}/{shot.index}-{take_index}/",
+                                    shot_id=f"cine-{shot.index}-{take_index}",
+                                    seed=seed, first=str(first),
+                                    last=str(last_path) if used_mode == "first_last" and last_path else None,
+                                    extend=extend,
+                                )
+                                break
+                            except RateLimitExhausted:
+                                remote_uri = None
+                        if not remote_uri:
+                            raise RateLimitExhausted("veo", settings.PROMO_VEO_MODEL, f"cine-{shot.index}-{take_index}", 4, "429")
                         source = "veo"
                         mode = used_mode
                     except BudgetExhausted as exc:

@@ -139,6 +139,24 @@ def test_first_last_and_extend_are_passed_to_veo(tmp_path, monkeypatch):
     assert extended["config"].last_frame is None
 
 
+def test_keyframe_waits_through_a_rate_limit(monkeypatch):
+    from vidgen.cinematic import pipeline
+    from vidgen.utils.retry import RateLimitExhausted
+
+    waits = []
+    calls = {"n": 0}
+
+    def fake_generate(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RateLimitExhausted("gemini_image", "image", "keyframe/1/4", 6, "429")
+
+    monkeypatch.setattr("vidgen.cinematic.providers.generate_keyframe", fake_generate)
+    pipeline._paid_keyframe(None, None, "image", "prompt", None, "keyframe/1/4", sleep_fn=waits.append)
+    assert calls["n"] == 3
+    assert waits == [20, 45, float(settings.CINEMATIC_IMAGE_GAP_SECONDS)]
+
+
 def test_paid_keyframe_creates_the_output_directory(tmp_path):
     from vidgen.cinematic.providers import generate_keyframe
 

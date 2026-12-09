@@ -95,7 +95,7 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
                 model=model, prompt=prompt,
                 config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9", output_mime_type="image/jpeg"),
             ),
-            "imagen", model, operation, max_attempts=2,
+            "imagen", model, operation, max_attempts=6,
             before_attempt=lambda: budget.reserve("imagen", operation),
         )
         dest.write_bytes(response.generated_images[0].image.image_bytes)
@@ -109,7 +109,7 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
                 image_config=types.ImageConfig(aspect_ratio="16:9", image_size=settings.CINEMATIC_IMAGE_SIZE),
             ),
         ),
-        "gemini_image", model, operation, max_attempts=2,
+        "gemini_image", model, operation, max_attempts=6,
         before_attempt=lambda: budget.reserve("gemini_image", operation),
     )
     for part in response.parts or []:
