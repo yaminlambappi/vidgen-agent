@@ -1,81 +1,57 @@
-# VidGen — IAM Requirements
+# Cloud Run IAM
 
-## Service Account
-
-Create a dedicated service account for the Cloud Run runner:
-
-```bash
-gcloud iam service-accounts create vidgen-runner \
-  --display-name "VidGen Production Runner" \
-  --project ${GOOGLE_CLOUD_PROJECT}
-```
-
-## Required Roles
-
-| Role | Purpose |
-|---|---|
-| `roles/storage.admin` | Read/write GCS bucket (state, assets, deliverables) |
-| `roles/aiplatform.user` | Call Veo and Gemini via Vertex AI |
-| `roles/run.invoker` | Allow Cloud Run Jobs to self-invoke (not required for external trigger) |
-| `roles/logging.logWriter` | Write structured logs to Cloud Logging |
-| `roles/cloudtrace.agent` | Write traces (optional but recommended) |
-
-## Grant roles
+Use one private Cloud Storage bucket for input objects, cache, job state, and
+deliverables. Grant the runtime service account object access on **that bucket**.
 
 ```bash
-SA="vidgen-runner@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com"
+PROJECT="${GOOGLE_CLOUD_PROJECT}"
+REGION="${GOOGLE_CLOUD_LOCATION:-us-central1}"
+SA="${SERVICE_ACCOUNT_EMAIL:-vidgen-runner@${PROJECT}.iam.gserviceaccount.com}"
+WORKER="${PROMO_WORKER_JOB:-vidgen-promo-worker}"
+SERVICE="${CLOUD_RUN_SERVICE:-vidgen-api}"
 
-for ROLE in \
-  roles/storage.admin \
-  roles/aiplatform.user \
-  roles/run.invoker \
-  roles/logging.logWriter \
-  roles/cloudtrace.agent; do
-  gcloud projects add-iam-policy-binding "${GOOGLE_CLOUD_PROJECT}" \
-    --member "serviceAccount:${SA}" \
-    --role "${ROLE}"
-done
+gcloud services enable run.googleapis.com aiplatform.googleapis.com storage.googleapis.com \
+  texttospeech.googleapis.com speech.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com \
+  --project "${PROJECT}"
+gcloud storage buckets add-iam-policy-binding "gs://${GCS_BUCKET}" \
+  --member "serviceAccount:${SA}" --role roles/storage.objectAdmin
+gcloud projects add-iam-policy-binding "${PROJECT}" \
+  --member "serviceAccount:${SA}" --role roles/aiplatform.user
+gcloud secrets add-iam-policy-binding "${VIDGEN_API_KEY_SECRET}" --project "${PROJECT}" \
+  --member "serviceAccount:${SA}" --role roles/secretmanager.secretAccessor
 ```
 
-## GCS Bucket
+The runtime account uses Application Default Credentials for Cloud TTS and
+Speech-to-Text. Grant `roles/speech.client` on the speech project for Chirp
+word alignment and `roles/run.viewer` if clients should see early worker
+termination through Cloud Run operation status.
+Enable billing and give the runtime account `roles/serviceusage.serviceUsageConsumer`
+on the Cloud TTS quota project if requests use an explicit quota project.
+
+Provision the service account, private bucket with uniform bucket-level
+access, Artifact Registry Docker repository, and Secret Manager secret before
+deploying. Keep the bucket private and use a lifecycle policy suited to your
+retention requirements on `promo/cache/` and `promo/jobs/`. The deployer needs
+Cloud Run deployment permissions, permission to act as the runtime account,
+and Artifact Registry write access on the repository.
+
+After creating the deployment, grant job execution with overrides on the worker
+and service invocation to authorized callers.
 
 ```bash
-gsutil mb -p ${GOOGLE_CLOUD_PROJECT} -l ${GOOGLE_CLOUD_LOCATION} gs://${GCS_BUCKET}
-
-# Allow the service account full access to the bucket
-gsutil iam ch serviceAccount:${SA}:roles/storage.admin gs://${GCS_BUCKET}
+gcloud run jobs add-iam-policy-binding "${WORKER}" --region "${REGION}" --project "${PROJECT}" \
+  --member "serviceAccount:${SA}" --role roles/run.jobsExecutorWithOverrides
+gcloud run services add-iam-policy-binding "${SERVICE}" --region "${REGION}" --project "${PROJECT}" \
+  --member "${VIDGEN_CALLER_MEMBER}" --role roles/run.invoker
 ```
 
-## Required APIs
+The deploy script sets Cloud Run concurrency to one and configures the worker
+with zero automatic retries. The worker claims a job with a GCS generation
+precondition, so a duplicate execution cannot charge the same job twice.
+Provide Cloud Run's identity token in `X-Serverless-Authorization` and the app's
+bearer token in `Authorization`. Give clients object viewer access or deliver
+their files through your own private distribution channel.
 
-Enable these APIs in the project:
-
-```bash
-gcloud services enable \
-  run.googleapis.com \
-  aiplatform.googleapis.com \
-  storage.googleapis.com \
-  texttospeech.googleapis.com \
-  artifactregistry.googleapis.com \
-  --project ${GOOGLE_CLOUD_PROJECT}
-```
-
-## Environment Variables (Cloud Run)
-
-| Variable | Required | Example |
-|---|---|---|
-| `FILM_MODE` | Yes | `production` |
-| `ALLOW_REAL_GENERATION` | Yes | `true` |
-| `GOOGLE_CLOUD_PROJECT` | Yes | `vidgen-504817` |
-| `GOOGLE_CLOUD_LOCATION` | Yes | `us-central1` |
-| `GCS_BUCKET` | Yes | `vidgen-media-assets` |
-| `VIDGEN_PROJECT_ID` | Yes (worker job only) | Set per-execution via `--update-env-vars` |
-| `VEO_MODEL` | No | `veo-3.1-generate-001` |
-| `DIRECTOR_MODEL` | No | `gemini-2.5-flash` |
-| `IMAGE_MODEL` | No | `gemini-2.5-flash-image` |
-| `TTS_VOICE` | No | `en-US-Neural2-J` |
-| `SHOTS_PER_SCENE` | No | `2` |
-| `MAX_SHOTS` | No | `42` |
-| `RETRY_ATTEMPTS` | No | `3` |
-| `VEO_TIMEOUT_SECONDS` | No | `1800` |
-| `CLOUD_RUN_JOB_NAME` | Yes (API) | `vidgen-worker` |
+See [.env.production.template](../.env.production.template) for supported settings.
+For GCS asset inputs, upload to `gs://<bucket>/inputs/`. Keep the runtime bucket scoped
+to this service. Callers who share this API token share the same trust boundary.
