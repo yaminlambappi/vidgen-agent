@@ -73,11 +73,16 @@ class Settings:
     CINEMATIC_IMAGE_GAP_SECONDS = float(os.getenv("CINEMATIC_IMAGE_GAP_SECONDS", "32"))
     CINEMATIC_LYRIA_USD = os.getenv("CINEMATIC_LYRIA_USD", "0.50")
     CINEMATIC_UPSCALE_USD = os.getenv("CINEMATIC_UPSCALE_USD", "0.15")
-    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
-    PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "us")
-    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "gemini-3.1-flash-image")
+    # Vertex AI model identifiers — only use names that exist on the platform.
+    # gemini-2.5-flash: valid Vertex AI Gemini model for text generation.
+    # imagen-3.0-generate-002: valid Vertex AI Imagen 3 model for image generation.
+    # veo-3.1-generate-001: valid Vertex AI Veo 3.1 model for video generation.
+    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "us-central1")
+    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "imagen-3.0-generate-002")
     PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "veo-3.1-generate-001")
-    PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "gemini-2.5-flash-tts")
+    # PROMO_GEMINI_TTS_MODEL is not used for generation; Cloud TTS uses the google-cloud-texttospeech SDK.
+    PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "")
     PROMO_CHIRP_VOICE = os.getenv("PROMO_CHIRP_VOICE", "")
     PROMO_VOICE_OPTIONS = tuple(
         v.strip() for v in os.getenv(
