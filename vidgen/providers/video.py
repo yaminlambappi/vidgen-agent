@@ -33,7 +33,9 @@ class VeoVideoGenerator(VideoGenerator):
 
     def _build_config(self, duration_seconds: int, output_uri: str, reference_assets: Iterable[dict] = (),
                       aspect_ratio: str = "16:9", generate_audio: bool = False,
-                      negative_prompt: str = "", seed: Optional[int] = None, resolution: str = ""):
+                      negative_prompt: str = "", seed: Optional[int] = None, resolution: str = "",
+                      last_frame: str | None = None, compression_quality: str = "",
+                      fps: int | None = None):
         args = dict(
             aspect_ratio=aspect_ratio or "16:9",
             duration_seconds=duration_seconds,
@@ -48,6 +50,13 @@ class VeoVideoGenerator(VideoGenerator):
             args["seed"] = int(seed)
         if resolution:
             args["resolution"] = resolution
+        if last_frame:
+            args["last_frame"] = types.Image.from_file(location=last_frame)
+        if compression_quality:
+            quality = getattr(types.VideoCompressionQuality, compression_quality, compression_quality)
+            args["compression_quality"] = quality
+        if fps:
+            args["fps"] = int(fps)
         references = []
         for asset in reference_assets:
             uri = asset.get("uri", "")
@@ -106,7 +115,9 @@ class VeoVideoGenerator(VideoGenerator):
                       aspect_ratio: str = "16:9", generate_audio: bool = False,
                       negative_prompt: str = "", seed: Optional[int] = None, resolution: str = "",
                       first_frame: str | None = None, before_submit=None,
-                      timeout_seconds: int | None = None, **_) -> GenerationJob:
+                      timeout_seconds: int | None = None,
+                      last_frame: str | None = None, extend_video: str | None = None,
+                      compression_quality: str = "", fps: int | None = None, **_) -> GenerationJob:
         if not output_uri.endswith("/"):
             output_uri += "/"
         # When reference images are supplied (reference_to_video mode),
@@ -118,6 +129,7 @@ class VeoVideoGenerator(VideoGenerator):
         else:
             valid = set(settings.VEO_VALID_DURATIONS) or {4, 6, 8}
             dur = duration if duration in valid else min(valid, key=lambda d: abs(d - duration))
+        extending = bool(extend_video)
         config = self._build_config(
             dur, output_uri, ref_list,
             aspect_ratio=aspect_ratio or "16:9",
@@ -125,16 +137,27 @@ class VeoVideoGenerator(VideoGenerator):
             negative_prompt=negative_prompt,
             seed=seed,
             resolution=resolution,
+            last_frame=None if extending else last_frame,
+            compression_quality=compression_quality,
+            fps=fps,
         )
 
-        input_image = (
-            {"image": types.Image.from_file(location=first_frame)} if first_frame else {}
-        )
+        input_image = {}
+        extend_input = {}
+        if extending:
+            if str(extend_video).startswith("gs://"):
+                extend_input["video"] = types.Video(uri=str(extend_video), mime_type="video/mp4")
+            else:
+                extend_input["video"] = types.Video(
+                    video_bytes=Path(extend_video).read_bytes(), mime_type="video/mp4",
+                )
+        elif first_frame:
+            input_image = {"image": types.Image.from_file(location=first_frame)}
 
         def _submit():
             print(f"[VEO] {shot_id} submitting...")
             return self.client.models.generate_videos(
-                model=self.model, prompt=prompt, config=config, **input_image
+                model=self.model, prompt=prompt, config=config, **input_image, **extend_input,
             )
 
         try:

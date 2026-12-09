@@ -414,6 +414,12 @@ def result_json(result: FilmResult) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "ad":
+        from vidgen.ads.cli import main as ad_main
+        return ad_main(argv[1:])
+    if argv and argv[0] == "cinematic":
+        from vidgen.cinematic.cli import main as cinematic_main
+        return cinematic_main(argv[1:])
     if not argv or argv[0] in ("promo", "--help", "-h"):
         from vidgen.promo.cli import main as promo_main
         return promo_main(argv[1:] if argv and argv[0] == "promo" else argv or ["--help"])
