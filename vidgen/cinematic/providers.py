@@ -154,8 +154,8 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
             last = str(exc)[:200]
             if attempt == 4:
                 raise RateLimitExhausted(provider, model, operation, attempt, last) from exc
-            print(f"[keyframe] {operation} waiting 20s ({last})", flush=True)
-            time.sleep(20)
+            print(f"[keyframe] {operation} waiting 35s ({last})", flush=True)
+            time.sleep(35)
             continue
         if model.startswith("imagen-"):
             images = getattr(response, "generated_images", None) or []
@@ -169,8 +169,8 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
         last = note
         if attempt == 4:
             raise RateLimitExhausted(provider, model, operation, attempt, last)
-        print(f"[keyframe] {operation} waiting 20s ({last})", flush=True)
-        time.sleep(20)
+        print(f"[keyframe] {operation} waiting 35s ({last})", flush=True)
+        time.sleep(35)
     raise RateLimitExhausted(provider, model, operation, 4, last)
 
 
