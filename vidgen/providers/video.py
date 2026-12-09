@@ -1,5 +1,8 @@
 """Veo video generation — confirmed working: veo-3.1-generate-001 on vidgen-504817."""
-import time, random, uuid
+import random
+import tempfile
+import time
+import uuid
 from pathlib import Path
 from typing import Iterable, Optional
 from google import genai
@@ -7,7 +10,7 @@ from google.genai import types
 from vidgen.providers.base import VideoGenerator
 from vidgen.models import GenerationJob
 from vidgen.config import settings
-from vidgen.utils.retry import call_with_retry, RateLimitExhausted
+from vidgen.utils.retry import AttemptBlocked, RateLimitExhausted, call_with_retry
 
 
 class MockVideoGenerator(VideoGenerator):
@@ -24,6 +27,7 @@ class VeoVideoGenerator(VideoGenerator):
             vertexai=True,
             project=settings.GOOGLE_CLOUD_PROJECT,
             location=settings.GOOGLE_CLOUD_LOCATION,
+            http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(attempts=1)),
         )
         self.model = settings.VEO_MODEL  # veo-3.1-generate-001
 
@@ -63,8 +67,8 @@ class VeoVideoGenerator(VideoGenerator):
         supported = set(types.GenerateVideosConfig.model_fields)
         return types.GenerateVideosConfig(**{k: v for k, v in args.items() if k in supported})
 
-    def _poll(self, operation):
-        deadline = time.monotonic() + settings.VEO_TIMEOUT_SECONDS
+    def _poll(self, operation, timeout_seconds: int | None = None):
+        deadline = time.monotonic() + (timeout_seconds or settings.VEO_TIMEOUT_SECONDS)
         delay = 5.0
         while time.monotonic() < deadline:
             try:
@@ -91,20 +95,18 @@ class VeoVideoGenerator(VideoGenerator):
             return uri
         vbytes = getattr(video, "video_bytes", None)
         if vbytes:
-            local = Path(settings.VIDGEN_WORK_ROOT) / f"veo_{uuid.uuid4().hex[:8]}.mp4"
-            local.write_bytes(vbytes)
-            st = CloudStorageProvider()
-            blob = f"projects/{shot_id}/{uuid.uuid4().hex[:8]}.mp4"
-            result = st.upload(str(local), blob)
-            local.unlink(missing_ok=True)
-            return result
+            with tempfile.TemporaryDirectory(prefix="veo-", dir=settings.VIDGEN_WORK_ROOT) as work:
+                local = Path(work) / "take.mp4"
+                local.write_bytes(vbytes)
+                return CloudStorageProvider().upload(str(local), f"{output_uri}{uuid.uuid4().hex}.mp4")
         return None
 
     def generate_shot(self, prompt: str, output_uri: str, duration: int = 8,
                       project_id: str = "", shot_id: str = "", reference_assets: Iterable[dict] = (),
                       aspect_ratio: str = "16:9", generate_audio: bool = False,
                       negative_prompt: str = "", seed: Optional[int] = None, resolution: str = "",
-                      **_) -> GenerationJob:
+                      first_frame: str | None = None, before_submit=None,
+                      timeout_seconds: int | None = None, **_) -> GenerationJob:
         if not output_uri.endswith("/"):
             output_uri += "/"
         # When reference images are supplied (reference_to_video mode),
@@ -117,7 +119,7 @@ class VeoVideoGenerator(VideoGenerator):
             valid = set(settings.VEO_VALID_DURATIONS) or {4, 6, 8}
             dur = duration if duration in valid else min(valid, key=lambda d: abs(d - duration))
         config = self._build_config(
-            dur, output_uri, reference_assets,
+            dur, output_uri, ref_list,
             aspect_ratio=aspect_ratio or "16:9",
             generate_audio=generate_audio,
             negative_prompt=negative_prompt,
@@ -125,17 +127,25 @@ class VeoVideoGenerator(VideoGenerator):
             resolution=resolution,
         )
 
-        def _submit() -> GenerationJob:
+        input_image = (
+            {"image": types.Image.from_file(location=first_frame)} if first_frame else {}
+        )
+
+        def _submit():
             print(f"[VEO] {shot_id} submitting...")
-            op = self.client.models.generate_videos(
-                model=self.model, prompt=prompt, config=config
+            return self.client.models.generate_videos(
+                model=self.model, prompt=prompt, config=config, **input_image
             )
-            op = self._poll(op)
 
+        try:
+            op = call_with_retry(
+                fn=_submit, provider="veo", model=self.model,
+                operation=f"generate_shot/{shot_id}", before_attempt=before_submit,
+            )
+            # An accepted operation can still be billed if polling times out.
+            op = self._poll(op, timeout_seconds)
             if not op.done:
-                # Treat timeout as transient so retry policy can re-submit
-                raise RuntimeError("Veo operation timed out (transient)")
-
+                raise RuntimeError("Veo operation timed out")
             err_obj = getattr(op, "error", None)
             if err_obj:
                 # err_obj may be a protobuf Status object (with .code) or a plain string.
@@ -154,13 +164,8 @@ class VeoVideoGenerator(VideoGenerator):
             return GenerationJob(project_id=project_id, shot_id=shot_id,
                                  status="completed", artifact_uri=uri)
 
-        try:
-            return call_with_retry(
-                fn=_submit,
-                provider="veo",
-                model=self.model,
-                operation=f"generate_shot/{shot_id}",
-            )
+        except AttemptBlocked:
+            raise
         except RateLimitExhausted as exc:
             return GenerationJob(
                 project_id=project_id, shot_id=shot_id,

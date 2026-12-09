@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List
+from typing import Callable, List
 from vidgen.models import GenerationJob
 
 
@@ -18,6 +18,9 @@ class VideoGenerator(ABC):
         negative_prompt: str = "",
         seed: int | None = None,
         resolution: str = "",
+        first_frame: str | None = None,
+        before_submit: Callable[[], None] | None = None,
+        timeout_seconds: int | None = None,
     ) -> GenerationJob:
         pass
 

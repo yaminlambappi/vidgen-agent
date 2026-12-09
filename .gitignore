@@ -78,3 +78,6 @@ project_state.json
 /tmp/vidgen/
 references/
 *.log
+
+# Promotional video job output and local briefs
+/out/

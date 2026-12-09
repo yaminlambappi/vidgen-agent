@@ -76,6 +76,10 @@ def is_retryable(exc: Exception) -> bool:
 
 # ── Structured error ──────────────────────────────────────────────────────────
 
+class AttemptBlocked(RuntimeError):
+    """A caller prevented a provider submission before it started."""
+
+
 class RateLimitExhausted(RuntimeError):
     """
     Raised when all retry attempts are exhausted for a transient provider error.
@@ -143,22 +147,18 @@ def _log_retry(provider: str, model: str, operation: str,
                attempt: int, max_attempts: int,
                delay: float, exc: Exception) -> None:
     reason = classify_error(exc)
-    # Never log the full exception which might contain credentials or tokens.
-    # Log only the classification and a short sanitised prefix.
-    short_msg = str(exc)[:120].replace("\n", " ")
     print(
         f"[RATE_LIMIT] provider={provider} model={model} operation={operation} "
         f"attempt={attempt} max_attempts={max_attempts} "
-        f"delay_seconds={delay:.1f} reason={reason} error={short_msg!r}"
+        f"delay_seconds={delay:.1f} reason={reason}"
     )
 
 
 def _log_exhausted(provider: str, model: str, operation: str,
                    attempts: int, exc: Exception) -> None:
-    short_msg = str(exc)[:120].replace("\n", " ")
     print(
         f"[RATE_LIMIT_EXHAUSTED] provider={provider} model={model} "
-        f"operation={operation} attempts={attempts} error={short_msg!r}"
+        f"operation={operation} attempts={attempts} reason={classify_error(exc)}"
     )
 
 
@@ -174,6 +174,7 @@ def call_with_retry(
     operation: str,
     max_attempts: Optional[int] = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    before_attempt: Callable[[], None] | None = None,
 ) -> T:
     """
     Call fn() with exponential-backoff retry on transient errors.
@@ -198,6 +199,8 @@ def call_with_retry(
     last_exc: Exception = RuntimeError("No attempt made")
 
     for attempt in range(1, n + 1):
+        if before_attempt is not None:
+            before_attempt()
         try:
             return fn()
         except Exception as exc:

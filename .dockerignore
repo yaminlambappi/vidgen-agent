@@ -1,0 +1,11 @@
+.git
+.venv
+.kilo
+.env
+.env.*
+__pycache__
+.pytest_cache
+references
+out
+tests
+*.bak

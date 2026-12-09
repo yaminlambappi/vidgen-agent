@@ -49,7 +49,7 @@ def probe(path: str) -> dict:
         [
             binary, "-v", "error", "-show_entries",
             "format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,"
-            "sample_aspect_ratio,sample_rate,channels",
+            "sample_aspect_ratio,sample_rate,channels,start_time,duration",
             "-of", "json", path,
         ],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60, check=False,
@@ -65,8 +65,19 @@ def probe(path: str) -> dict:
         fps = float(Fraction(rate))
     except (ValueError, ZeroDivisionError):
         fps = 0.0
+    def seconds(stream, key, fallback=0):
+        try:
+            return float((stream or {}).get(key, fallback))
+        except (TypeError, ValueError):
+            return fallback
+
+    whole = seconds(data.get("format"), "duration")
     return {
-        "duration": float((data.get("format") or {}).get("duration") or 0),
+        "duration": whole,
+        "video_duration": seconds(video, "duration", whole if video else 0),
+        "audio_duration": seconds(audio, "duration", whole if audio else 0),
+        "video_start": seconds(video, "start_time"),
+        "audio_start": seconds(audio, "start_time"),
         "width": int(video.get("width") or 0),
         "height": int(video.get("height") or 0),
         "fps": fps,
