@@ -139,6 +139,31 @@ def test_first_last_and_extend_are_passed_to_veo(tmp_path, monkeypatch):
     assert extended["config"].last_frame is None
 
 
+def test_paid_keyframe_creates_the_output_directory(tmp_path):
+    from vidgen.cinematic.providers import generate_keyframe
+
+    class _Image:
+        image_bytes = b"not-a-real-jpeg"
+
+    class _Generated:
+        image = _Image()
+
+    class _Response:
+        generated_images = [_Generated()]
+
+    class _Models:
+        def generate_images(self, **_kwargs):
+            return _Response()
+
+    class _Client:
+        models = _Models()
+
+    dest = tmp_path / "keyframes" / "shot-01-c1.jpg"
+    generate_keyframe(_Client(), MagicMock(), "imagen-test", "a still", dest, "keyframe/1/1")
+    assert dest.is_file()
+    assert dest.read_bytes() == b"not-a-real-jpeg"
+
+
 def test_concept_gate_writes_a_board_and_makes_no_paid_call(tmp_path, monkeypatch):
     from vidgen.providers.video import VeoVideoGenerator
 

@@ -88,6 +88,7 @@ def choose_upscale_model(names: list[str]) -> str | None:
 def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str) -> None:
     from google.genai import types
 
+    dest.parent.mkdir(parents=True, exist_ok=True)
     if model.startswith("imagen-"):
         response = call_with_retry(
             lambda: gemini.models.generate_images(

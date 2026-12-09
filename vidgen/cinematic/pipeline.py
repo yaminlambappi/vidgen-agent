@@ -241,6 +241,7 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
         except Exception as exc:
             state["image_model_note"] = f"model list failed ({type(exc).__name__}); using {model}"
         state["image_model"] = model
+    (out / "keyframes").mkdir(parents=True, exist_ok=True)
     rows = []
     for shot in treatment.shots:
         measured = []
@@ -271,6 +272,7 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
         return
     treatment = Treatment.model_validate(state["treatment"])
     picks = {int(key): int(value) for key, value in state["keyframe_picks"].items()}
+    (out / "takes").mkdir(parents=True, exist_ok=True)
     veo = storage = None
     if real:
         from vidgen.providers.storage import CloudStorageProvider
