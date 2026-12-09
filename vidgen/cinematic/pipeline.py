@@ -234,7 +234,7 @@ def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, 
 
     print(f"[keyframe] {operation}", flush=True)
     last: RateLimitExhausted | None = None
-    for wait in (0, 20, 45, 90, 120):
+    for wait in (0, 30):
         if wait:
             print(f"[keyframe] {operation} rate limited, waiting {wait}s", flush=True)
             sleep_fn(wait)

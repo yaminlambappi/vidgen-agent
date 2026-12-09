@@ -1,6 +1,7 @@
 """Paid calls for cinematic mode. Simulation never imports this module's clients."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from vidgen.config import settings
@@ -88,30 +89,44 @@ def choose_upscale_model(names: list[str]) -> str | None:
 def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str) -> None:
     from google.genai import types
 
+    from vidgen.utils.retry import RateLimitExhausted, classify_error
+
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if model.startswith("imagen-"):
-        response = call_with_retry(
-            lambda: gemini.models.generate_images(
+    provider = "imagen" if model.startswith("imagen-") else "gemini_image"
+    budget.reserve(provider, operation)
+
+    def _once():
+        if model.startswith("imagen-"):
+            return gemini.models.generate_images(
                 model=model, prompt=prompt,
                 config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9", output_mime_type="image/jpeg"),
-            ),
-            "imagen", model, operation, max_attempts=6,
-            before_attempt=lambda: budget.reserve("imagen", operation),
-        )
-        dest.write_bytes(response.generated_images[0].image.image_bytes)
-        return
-    response = call_with_retry(
-        lambda: gemini.models.generate_content(
+            )
+        return gemini.models.generate_content(
             model=model, contents=prompt,
             config=types.GenerateContentConfig(
                 response_modalities=["TEXT", "IMAGE"],
                 max_output_tokens=4096,
                 image_config=types.ImageConfig(aspect_ratio="16:9", image_size=settings.CINEMATIC_IMAGE_SIZE),
             ),
-        ),
-        "gemini_image", model, operation, max_attempts=6,
-        before_attempt=lambda: budget.reserve("gemini_image", operation),
-    )
+        )
+
+    response = None
+    last = "no attempt"
+    for attempt in range(1, 5):
+        try:
+            response = _once()
+            break
+        except Exception as exc:
+            if classify_error(exc) == "deterministic":
+                raise
+            last = str(exc)[:200]
+            if attempt == 4:
+                raise RateLimitExhausted(provider, model, operation, attempt, last) from exc
+            print(f"[keyframe] {operation} waiting 20s", flush=True)
+            time.sleep(20)
+    if model.startswith("imagen-"):
+        dest.write_bytes(response.generated_images[0].image.image_bytes)
+        return
     for part in response.parts or []:
         if not part.thought and part.inline_data and (part.inline_data.mime_type or "").startswith("image/"):
             dest.write_bytes(part.inline_data.data)

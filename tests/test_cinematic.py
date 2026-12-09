@@ -148,13 +148,13 @@ def test_keyframe_waits_through_a_rate_limit(monkeypatch):
 
     def fake_generate(*_args, **_kwargs):
         calls["n"] += 1
-        if calls["n"] < 3:
-            raise RateLimitExhausted("gemini_image", "image", "keyframe/1/4", 6, "429")
+        if calls["n"] < 2:
+            raise RateLimitExhausted("gemini_image", "image", "keyframe/1/4", 4, "429")
 
     monkeypatch.setattr("vidgen.cinematic.providers.generate_keyframe", fake_generate)
     pipeline._paid_keyframe(None, None, "image", "prompt", None, "keyframe/1/4", sleep_fn=waits.append)
-    assert calls["n"] == 3
-    assert waits == [20, 45, float(settings.CINEMATIC_IMAGE_GAP_SECONDS)]
+    assert calls["n"] == 2
+    assert waits == [30, float(settings.CINEMATIC_IMAGE_GAP_SECONDS)]
 
 
 def test_paid_keyframe_creates_the_output_directory(tmp_path):
@@ -180,6 +180,43 @@ def test_paid_keyframe_creates_the_output_directory(tmp_path):
     generate_keyframe(_Client(), MagicMock(), "imagen-test", "a still", dest, "keyframe/1/1")
     assert dest.is_file()
     assert dest.read_bytes() == b"not-a-real-jpeg"
+
+
+def test_image_rate_limit_reserves_one_call(monkeypatch, tmp_path):
+    from vidgen.cinematic import providers
+
+    calls = {"n": 0}
+
+    class _Part:
+        thought = False
+
+        class _Inline:
+            mime_type = "image/jpeg"
+            data = b"jpeg"
+
+        inline_data = _Inline()
+
+    class _Models:
+        def generate_content(self, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+            class _Response:
+                parts = [_Part()]
+
+            return _Response()
+
+    class _Client:
+        models = _Models()
+
+    budget = MagicMock()
+    monkeypatch.setattr(providers.time, "sleep", lambda _seconds: None)
+    dest = tmp_path / "shot.jpg"
+    providers.generate_keyframe(_Client(), budget, "gemini-3.1-flash-image", "a still", dest, "keyframe/1/1")
+    assert calls["n"] == 2
+    assert budget.reserve.call_count == 1
+    assert dest.read_bytes() == b"jpeg"
 
 
 def test_concept_gate_writes_a_board_and_makes_no_paid_call(tmp_path, monkeypatch):
