@@ -1,0 +1,26 @@
+[
+  {
+    "name": "whoosh",
+    "file": "whoosh.wav",
+    "duration": 0.45,
+    "role": "cut_transition",
+    "source": "Original procedural SFX, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  },
+  {
+    "name": "hit",
+    "file": "hit.wav",
+    "duration": 0.55,
+    "role": "impact_drop",
+    "source": "Original procedural SFX, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  },
+  {
+    "name": "riser",
+    "file": "riser.wav",
+    "duration": 1.2,
+    "role": "pre_drop_build",
+    "source": "Original procedural SFX, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  }
+]

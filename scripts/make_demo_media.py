@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 MEDIA = ROOT / "examples/media"
 MUSIC = ROOT / "assets/music"
+SFX = ROOT / "assets/sfx"
 FONT = ROOT / "assets/fonts/Inter-Bold.otf"
 SIZE = 1200
 Y, X = np.mgrid[0:SIZE, 0:SIZE].astype(np.float32)
@@ -186,38 +187,127 @@ def logo(stem, name, foreground, accent):
 
 
 def track(filename, bpm, chord_roots, timbre):
-    rate = 32000
+    rate = 48000
     beat = 60 / bpm
-    length = round(32 * beat * rate)
+    total_beats = 64  # ~30-42s with real build + drop dynamics
+    length = round(total_beats * beat * rate)
     audio = np.zeros((length, 2), dtype=np.float64)
     rng = np.random.default_rng(77 + bpm)
-    for step in range(64):
-        k = step // 16
+    # Four dynamic sections across 128 eighth-note steps:
+    # 0..23   quiet sparse intro (~0.18x)
+    # 24..55  rising build (~0.25x -> 0.72x with snare roll)
+    # 56..111 full-energy drop (~1.0x with kick, sub-bass, bright chords)
+    # 112..127 soft resolve (~0.24x)
+    for step in range(total_beats * 2):
+        k = (step // 16) % len(chord_roots)
         root = chord_roots[k]
         index = (0, 7, 12, 4, 14, 7, 16, 11)[step % 8]
         if step % 16 >= 8:
             index = (0, 12, 7, 4, 9, 7, 14, 11)[step % 8]
         hz = 440 * 2**((root + index - 69) / 12)
         t = np.arange(round(2.0 * beat * rate)) / rate
-        env = np.minimum(t / .016, 1) * np.exp(-t / (beat*.47))
-        partial = np.sin(2*np.pi*hz*t) + (.3 if timbre == "warm" else .16)*np.sin(4*np.pi*hz*t)
-        signal = partial * env * (.12 if step % 2 else .19)
-        if step % 2 == 0:
-            signal += .24*np.sin(2*np.pi*hz/4*t) * np.minimum(t/.025, 1)*np.exp(-t/(beat*.54))
-        if step % 8 in (0, 4):
-            signal += .30*np.sin(2*np.pi*(49*t+4*(1-np.exp(-31*t)))) * np.exp(-22*t)
-        if step % 8 in (2, 6):
-            signal += .075*rng.normal(size=len(t))*np.exp(-36*t)
-        dest = (round(step*beat*rate/2) + np.arange(len(t))) % length
-        audio[dest, 0] += signal * (.82 if step%2 else 1)
-        audio[dest, 1] += signal * (1 if step%2 else .82)
+        env = np.minimum(t / .016, 1) * np.exp(-t / (beat * .47))
+        partial = np.sin(2 * np.pi * hz * t) + (.32 if timbre == "warm" else .20) * np.sin(4 * np.pi * hz * t)
+
+        if step < 24:
+            section_gain = 0.16
+            in_drop = False
+            in_build = False
+        elif step < 56:
+            progress = (step - 24) / 32.0
+            section_gain = 0.22 + 0.55 * (progress ** 1.4)
+            in_drop = False
+            in_build = True
+        elif step < 112:
+            section_gain = 1.0
+            in_drop = True
+            in_build = False
+        else:
+            section_gain = 0.22
+            in_drop = False
+            in_build = False
+
+        signal = partial * env * (.14 if step % 2 else .22) * section_gain
+        if (in_drop or in_build) and step % 2 == 0:
+            bass_gain = 0.34 if in_drop else 0.14 * section_gain
+            signal += bass_gain * np.sin(2 * np.pi * hz / 4 * t) * np.minimum(t / .02, 1) * np.exp(-t / (beat * .6))
+        if in_drop and step % 8 in (0, 4):
+            signal += 0.42 * np.sin(2 * np.pi * (52 * t + 5 * (1 - np.exp(-32 * t)))) * np.exp(-18 * t)
+        if in_drop and step % 8 in (2, 6):
+            signal += 0.12 * rng.normal(size=len(t)) * np.exp(-30 * t)
+        if in_build and step >= 40:
+            # Rising snare/noise pulse into the drop
+            roll = (step - 40) / 16.0
+            signal += (0.04 + 0.14 * roll) * rng.normal(size=len(t)) * np.exp(-26 * t)
+
+        dest = (round(step * beat * rate / 2) + np.arange(len(t))) % length
+        audio[dest, 0] += signal * (.84 if step % 2 else 1.0)
+        audio[dest, 1] += signal * (1.0 if step % 2 else .84)
+
     target = MUSIC / filename
     with wave.open(str(target.with_suffix(".wav")), "wb") as w:
         w.setparams((2, 2, rate, length, "NONE", "not compressed"))
-        w.writeframes((audio / np.max(abs(audio)) * 27000).astype("<i2").tobytes())
+        w.writeframes((audio / max(1e-9, np.max(np.abs(audio))) * 29000).astype("<i2").tobytes())
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(target.with_suffix(".wav")),
                     "-c:a", "flac", str(target)], check=True)
     target.with_suffix(".wav").unlink()
+
+
+def generate_sfx():
+    SFX.mkdir(parents=True, exist_ok=True)
+    rate = 48000
+    rng = np.random.default_rng(2026)
+
+    def write_wav(name, stereo):
+        peak = max(1e-9, float(np.max(np.abs(stereo))))
+        pcm = (stereo / peak * 29000).astype("<i2")
+        with wave.open(str(SFX / name), "wb") as w:
+            w.setparams((2, 2, rate, len(pcm), "NONE", "not compressed"))
+            w.writeframes(pcm.tobytes())
+
+    # 1. Whoosh (0.45s swept filtered noise with stereo pan)
+    t = np.arange(int(0.45 * rate)) / rate
+    env = np.sin(np.pi * t / 0.45) ** 1.6
+    noise = rng.normal(size=len(t))
+    # Simple resonant sweep via AM + smoothed noise
+    sweep = np.sin(2 * np.pi * (180 * t + 900 * t * t)) * 0.35 + np.convolve(noise, np.ones(14) / 14, mode="same") * 0.85
+    pan = np.linspace(0.25, 1.0, len(t))
+    write_wav("whoosh.wav", np.column_stack([sweep * env * (1.25 - pan), sweep * env * pan]))
+
+    # 2. Hit (0.55s sub-bass impact + crisp transient)
+    t = np.arange(int(0.55 * rate)) / rate
+    sub = np.sin(2 * np.pi * (42 * t + 75 * (1 - np.exp(-24 * t)) / 24)) * np.exp(-5.5 * t)
+    click = rng.normal(size=len(t)) * np.exp(-65 * t) * 0.45
+    body = sub * 0.95 + click
+    write_wav("hit.wav", np.column_stack([body, body * 0.97]))
+
+    # 3. Riser (1.2s ascending harmonic shimmer + filtered noise swell)
+    t = np.arange(int(1.2 * rate)) / rate
+    progress = t / 1.2
+    env = (progress ** 2.2) * np.minimum(1.0, (1.2 - t) / 0.04)
+    freq = 160 + 820 * (progress ** 2)
+    phase = 2 * np.pi * np.cumsum(freq) / rate
+    tone = 0.55 * np.sin(phase) + 0.25 * np.sin(2 * phase)
+    airy = np.convolve(rng.normal(size=len(t)), np.ones(8) / 8, mode="same") * 0.45
+    riser = (tone + airy) * env
+    write_wav("riser.wav", np.column_stack([riser, riser * (0.9 + 0.1 * np.sin(2 * np.pi * 4 * t))]))
+
+    library = [
+        {"name": "whoosh", "file": "whoosh.wav", "duration": 0.45, "role": "cut_transition",
+         "source": "Original procedural SFX, scripts/make_demo_media.py", "license": "CC0-1.0"},
+        {"name": "hit", "file": "hit.wav", "duration": 0.55, "role": "impact_drop",
+         "source": "Original procedural SFX, scripts/make_demo_media.py", "license": "CC0-1.0"},
+        {"name": "riser", "file": "riser.wav", "duration": 1.20, "role": "pre_drop_build",
+         "source": "Original procedural SFX, scripts/make_demo_media.py", "license": "CC0-1.0"},
+    ]
+    (SFX / "library.json").write_text(json.dumps(library, indent=2) + "\n", encoding="utf-8")
+    (SFX / "LICENSE.md").write_text(
+        "# Bundled SFX\n\n"
+        "whoosh.wav, hit.wav, and riser.wav are original procedural sound effects dedicated to the "
+        "public domain under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/).\n"
+        "Generated locally by `scripts/make_demo_media.py`.\n",
+        encoding="utf-8",
+    )
 
 
 def main():
@@ -239,10 +329,15 @@ def main():
     library = []
     for title, filename, bpm, mood, notes, timbre in items:
         track(filename, bpm, notes, timbre)
-        library.append(dict(title=title, file=filename, bpm=bpm, mood=mood,
-                            source="Original procedural composition, scripts/make_demo_media.py",
-                            license="CC0-1.0"))
-    (MUSIC / "library.json").write_text(json.dumps(library, indent=2) + "\n")
+        beat = 60.0 / bpm
+        library.append(dict(
+            title=title, file=filename, bpm=bpm, mood=mood,
+            build_at_sec=round(12 * beat, 2), drop_at_sec=round(28 * beat, 2),
+            source="Original procedural composition, scripts/make_demo_media.py",
+            license="CC0-1.0",
+        ))
+    (MUSIC / "library.json").write_text(json.dumps(library, indent=2) + "\n", encoding="utf-8")
+    generate_sfx()
 
 
 if __name__ == "__main__":

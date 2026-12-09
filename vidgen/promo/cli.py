@@ -14,6 +14,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--brief", type=Path)
     parser.add_argument("--out", type=Path, default=Path("out"))
     parser.add_argument("--simulation", action="store_true", help="Disable all paid generation for this run")
+    parser.add_argument("--approve", action="store_true", help="Approve keyframe/animatic preview and allow Veo generation")
+    parser.add_argument("--stop-for-approval", action="store_true", help="Stop after generating keyframe/animatic preview")
+    parser.add_argument("--max-veo-clips", type=int, default=None, help="Cap Veo I2V clip generations for this run (up to MAX_VEO_CLIPS, default 8; generates up to 2 distinct-motion clips per photo)")
+    parser.add_argument("--voiceover-mode", choices=["auto", "voice", "music_only"])
+    parser.add_argument("--voice-choice", type=int, choices=[1, 2, 3])
     for field in ("business-name", "product-or-service", "offer", "target-audience", "tone",
                   "cta-text", "cta-url", "cta-phone", "logo", "language"):
         parser.add_argument(f"--{field}")
@@ -33,7 +38,8 @@ def main(argv: list[str]) -> int:
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         base_dir = args.brief.resolve().parent
-    override = {k: v for k, v in vars(args).items() if k not in ("brief", "out", "simulation") and v is not None}
+    skip = ("brief", "out", "simulation", "approve", "stop_for_approval", "max_veo_clips")
+    override = {k: v for k, v in vars(args).items() if k not in skip and v is not None}
     if args.brand_colors:
         override["brand_colors"] = dict(zip(("primary", "secondary", "accent"), args.brand_colors))
     for field in ("logo", "images", "clips"):
@@ -44,10 +50,15 @@ def main(argv: list[str]) -> int:
         override[field] = paths[0] if field == "logo" else paths
     try:
         brief = Brief.model_validate({**data, **override})
-        result = generate(brief, out=args.out, base_dir=base_dir, simulation=args.simulation)
+        result = generate(
+            brief, out=args.out, base_dir=base_dir,
+            simulation=args.simulation, approved=args.approve,
+            stop_for_approval=args.stop_for_approval,
+            max_veo_clips=args.max_veo_clips,
+        )
     except ValidationError as exc:
         parser.error(exc.json(include_input=False))
-    except BriefError as exc:
+    except (BriefError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

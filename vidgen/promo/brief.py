@@ -50,13 +50,18 @@ class Brief(BaseModel):
     cta_phone: Annotated[Text, Field(max_length=32)] | None = None
     brand_colors: BrandColors
     logo: str = Field(min_length=1)
-    images: list[str] = Field(min_length=1, max_length=8)
+    images: list[str] = Field(default_factory=list, max_length=8)
     clips: list[str] = Field(default_factory=list, max_length=8)
     language: str = Field(default="en-US", pattern=r"^[a-z]{2,3}-[A-Z]{2}$")
     aspect_ratios: list[Aspect] = Field(default_factory=lambda: ["9:16"], min_length=1, max_length=3)
     duration: Literal[15, 30] = 15
-    voiceover_lines: list[Text] | None = Field(default=None, min_length=5, max_length=5)
-    headlines: list[Annotated[Text, Field(max_length=80)]] | None = Field(default=None, min_length=5, max_length=5)
+    voiceover_mode: Literal["auto", "voice", "music_only"] = "auto"
+    voice_choice: int = Field(default=1, ge=1, le=3)
+    voice_style: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = (
+        "Warm, conversational, natural pace with brief pauses; never announcer-like."
+    )
+    voiceover_lines: list[Text] | None = Field(default=None, min_length=1, max_length=24)
+    headlines: list[Annotated[Text, Field(max_length=80)]] | None = Field(default=None, min_length=1, max_length=24)
 
     @field_validator("offer", "business_name", "product_or_service", "cta_text", "target_audience", "tone")
     @classmethod
@@ -98,6 +103,21 @@ class Brief(BaseModel):
     def model_post_init(self, context) -> None:
         if not (self.cta_url or self.cta_phone):
             raise ValueError("provide cta_url or cta_phone")
+        if not self.images and not self.clips:
+            raise ValueError(
+                "No usable client photos or video footage supplied. "
+                "Provide at least one sharp photo (images) or video clip (clips) — "
+                "code-drawn illustrations are never used as visuals."
+            )
+
+    @property
+    def uses_voiceover(self) -> bool:
+        """15s ads default to music + kinetic text; 30s ads default to voiceover."""
+        if self.voiceover_mode == "music_only":
+            return False
+        if self.voiceover_mode == "voice":
+            return True
+        return self.duration >= 30
 
 
 @dataclass(frozen=True)
@@ -211,6 +231,8 @@ def prepare_assets(brief: Brief, root: Path, base_dir: Path | None, storage=None
     prepare(brief.logo, logo.name, "logo")
     images = tuple(prepare(value, f"image-{i}.jpg", "photo") for i, value in enumerate(brief.images, 1))
     clips = tuple(prepare(value, f"clip-{i}.mp4", "clip") for i, value in enumerate(brief.clips, 1))
+    if not images and not clips:
+        raise BriefError("No usable client photos or video footage provided. Please supply sharp photos or footage.")
     posters = []
     for i, clip in enumerate(clips, 1):
         poster = root / f"poster-{i}.jpg"

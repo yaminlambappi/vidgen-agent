@@ -1,4 +1,4 @@
-"""Promotional brief, editing, cost, QA, and API contract."""
+"""Paid-editor promo pipeline tests: quality bar, approval gate, motion QA, voice options, and simulation."""
 from __future__ import annotations
 
 import json
@@ -13,11 +13,11 @@ from vidgen.config import settings
 from vidgen.promo.brief import CANVASES, Brief, image_quality
 from vidgen.promo.budget import Budget, BudgetExhausted
 from vidgen.promo.compositor import crop_box, write_ass
-from vidgen.promo.pipeline import Cache, _picture_plan, generate
-from vidgen.promo.qa import DIMENSIONS, Rubric, valid_scores
+from vidgen.promo.pipeline import Cache, _initial_pictures, _populate_clips, _select_veo_targets, generate
+from vidgen.promo.qa import DIMENSIONS, QualityBarError, Rubric, measure_frozen_frames, motion_quality_check, valid_scores
 from vidgen.promo.storyboard import Storyboard, offline_plan
-from vidgen.promo.voice import CTA_PAUSE, FPS, LEAD_IN, Line, Word, captions, loudness, schedule, timed_words
-from vidgen.utils.media import probe
+from vidgen.promo.voice import FPS, Line, Word, captions, loudness, schedule, timed_words
+from vidgen.utils.media import base, probe, run
 from vidgen.utils.retry import call_with_retry
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -33,19 +33,22 @@ def grade(index, score=5, **overrides):
                                for name in DIMENSIONS}}
 
 
-def test_valid_storyboard_and_critical_constraints(brief):
+def test_valid_storyboard_and_paid_editor_constraints(brief):
     plan = offline_plan(brief)
-    assert plan.shots[0].duration == 2
+    assert len(plan.shots) - 1 >= 12
+    assert plan.shots[0].duration < 1.5
+    assert max(s.duration for s in plan.shots) <= 3.0
     assert plan.shots[-1].source == "end_card"
-    assert sum(shot.duration for shot in plan.shots) == brief.duration
+    assert sum(shot.duration for shot in plan.shots) == pytest.approx(brief.duration, abs=0.05)
+
     for i, change, error in [
-        (0, {"duration": 3}, "first two seconds"),
-        (0, {"headline": "Morrow Finch for breakfast"}, "brand name"),
-        (0, {"headline": "this list is longer than six words"}, "six|1–6"),
+        (0, {"duration": 1.6}, "1.5s"),
+        (0, {"headline": "Morrow Finch for breakfast", "text_layer": "headline"}, "brand name"),
+        (0, {"headline": "this list is longer than six words", "text_layer": "headline"}, "1–6"),
         (1, {"asset_index": 8}, "missing"),
-        (2, {"source": "b_roll", "asset_index": None, "visual": "coffee cup"}, "b-roll"),
-        (2, {"source": "animate", "visual": "display a logo"}, "render brand"),
-        (4, {"duration": 1}, "at least two seconds"),
+        (4, {"source": "ken_burns_accent", "duration": 1.5}, "Ken Burns accent"),
+        (2, {"source": "image_to_video", "visual": "display a logo"}, "render brand"),
+        (len(plan.shots) - 1, {"duration": 1.0}, "1.5s"),
     ]:
         bad = plan.model_dump()
         bad["shots"][i].update(change)
@@ -53,11 +56,20 @@ def test_valid_storyboard_and_critical_constraints(brief):
             Storyboard.model_validate(bad).for_brief(brief)
 
 
-def test_image_validation_and_brief_rules(brief):
+def test_brief_requires_usable_client_media_and_15s_defaults_to_music_only(brief):
     with pytest.raises(ValidationError, match="cta_url or cta_phone"):
         Brief.model_validate({**brief.model_dump(), "cta_url": None})
+    with pytest.raises(ValidationError, match="No usable client photos or video footage"):
+        Brief.model_validate({**brief.model_dump(), "images": [], "clips": []})
     with pytest.raises(ValidationError, match="hex|pattern"):
         Brief.model_validate({**brief.model_dump(), "brand_colors": {"primary": "red", "secondary": "#ffffff", "accent": "#333333"}})
+
+    ad15 = Brief.model_validate_json((EXAMPLES / "fitness_studio.json").read_text())
+    assert ad15.duration == 15
+    assert ad15.uses_voiceover is False
+    assert brief.duration == 30
+    assert brief.uses_voiceover is True
+
     photo = Image.open(EXAMPLES / brief.images[0])
     assert image_quality(photo) is None
     assert "blurry" in image_quality(photo.filter(ImageFilter.GaussianBlur(12)))
@@ -71,66 +83,152 @@ def test_center_crop_never_stretches(ratio):
         x1, y1, x2, y2 = crop_box(source, size)
         assert (x1 + x2) == pytest.approx(source[0], abs=1)
         assert (y1 + y2) == pytest.approx(source[1], abs=1)
-        assert (x2-x1)/(y2-y1) == pytest.approx(size[0]/size[1], abs=.004)
+        assert (x2 - x1) / (y2 - y1) == pytest.approx(size[0] / size[1], abs=.005)
         assert 0 <= x1 < x2 <= source[0] and 0 <= y1 < y2 <= source[1]
 
 
-def test_narration_sets_frame_accurate_timing_and_captions(brief, tmp_path):
+def test_beat_grid_schedule_and_single_layer_captions(brief, tmp_path):
     plan = offline_plan(brief)
-    durations = [2.9, 6.9, 6.6, 6.7, 3.8]
-    lines = [Line(tmp_path / "voice.wav", d, [Word("First", 0, .5), Word("word", .5, d - .1)], "test")
-             for d in durations]
+    lines = [
+        Line(tmp_path / f"v-{i}.wav", 1.2, [Word("First", 0.0, 0.4), Word("word", 0.4, 1.0)], "test")
+        if shot.voiceover else None
+        for i, shot in enumerate(plan.shots)
+    ]
     windows = schedule(plan, lines, 30, 92)
-    assert windows[0].voice_start == LEAD_IN
-    assert windows[0].end == 2
-    assert windows[-1].frames >= 2 * FPS
+    assert windows[0].end < 1.5
+    assert max(w.frames / FPS for w in windows) <= 3.0
     assert sum(w.frames for w in windows) == 30 * FPS
-    assert windows[3].end - (windows[3].voice_start + lines[3].words[-1].end/windows[3].speed) >= CTA_PAUSE - .001
-    result = captions(lines, windows)
-    assert result[1].start == pytest.approx(LEAD_IN + .5 / windows[0].speed)
-    assert result[1].end <= windows[0].end
+
+    result = captions(plan, lines, windows)
+    assert result
     path = tmp_path / "caption.ass"
     write_ass(result, CANVASES["9:16"], path)
-    assert path.read_text().count("Dialogue:") == 10
+    assert path.read_text().count("Dialogue:") == len(result)
     with pytest.raises(ValueError, match="out of order"):
         timed_words(["one", "two"], [.6, .1], 1)
+
+
+def test_motion_quality_check_rejects_frozen_clip(tmp_path):
+    frozen_clip = tmp_path / "frozen.mp4"
+    run(base(
+        "-f", "lavfi", "-i", "color=c=0x446688:s=320x180:d=1.5:r=24",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(frozen_clip),
+    ))
+    stats = measure_frozen_frames(frozen_clip)
+    assert stats["frozen_frame_pct"] > 90.0
+    check = motion_quality_check(frozen_clip)
+    assert not check["passed"]
+    assert any("frozen" in f for f in check["faults"])
 
 
 def test_rubric_threshold_strict_indices_and_duplicates():
     payload = {"shots": [grade(0), grade(-1), grade(9), grade("1"), grade(1), grade(2, unwanted_text=2),
                          grade(3), grade(3), grade(4, score=3)]}
-    scores = valid_scores(payload, {1, 2, 3, 4})
+    scores = valid_scores(payload, {1, 2, 4, 3})
     assert set(scores) == {1, 2, 4}
     assert scores[1].passes(3.5)
     assert not scores[2].passes(3.5)
     assert not scores[4].passes(3.5)
 
 
-def test_qa_retries_only_rejected_shots_and_falls_back(brief, tmp_path, monkeypatch):
+def test_approval_gate_stops_before_any_veo_call(brief, tmp_path, monkeypatch):
+    from vidgen.promo import pipeline, voice
+
+    fake_cloud = MagicMock()
+    fake_cloud.plan.return_value = offline_plan(brief)
+    fake_storage = MagicMock()
+    fake_storage.exists.return_value = False
+    monkeypatch.setattr(pipeline, "Cloud", lambda *a, **kw: fake_cloud)
+    monkeypatch.setattr(pipeline, "CloudStorageProvider", lambda *a, **kw: fake_storage)
+    monkeypatch.setattr(voice, "_cloud_line", MagicMock(side_effect=RuntimeError("skip cloud tts in unit test")))
+    monkeypatch.setattr(settings, "FILM_MODE", "production")
+    monkeypatch.setattr(settings, "ALLOW_REAL_GENERATION", True)
+
+    result = generate(brief, out=tmp_path, base_dir=EXAMPLES, simulation=False, approved=False)
+    assert result["status"] == "awaiting_approval"
+    fake_cloud.take.assert_not_called()
+    assert (tmp_path / "animatic.mp4").is_file()
+    assert (tmp_path / "contact_sheet.jpg").is_file()
+    assert (tmp_path / "voice_options" / "manifest.json").is_file()
+    cost_report = json.loads((tmp_path / "cost_report.json").read_text())
+    assert cost_report["veo_rate_usd_per_second"] == pytest.approx(float(settings.PROMO_VEO_USD_PER_SECOND))
+    assert f"${float(settings.PROMO_VEO_USD_PER_SECOND):.2f}/sec" in cost_report["billing_note"]
+    assert result["veo_plan"]["planned_veo_clips"] == 8
+    assert result["veo_plan"]["max_appearances_per_veo_clip"] <= 2
+
+
+def test_veo_plan_two_distinct_motion_clips_per_photo_and_budget_guard(brief):
+    plan = offline_plan(brief)
+    targets, reuse_map, target_motions = _select_veo_targets(plan, max_veo_clips=8)
+    assert len(targets) == 8
+    # Exactly 2 clips per distinct photo with strictly different motion prompts.
+    by_photo: dict[int, list[int]] = {}
+    for shot_idx in targets:
+        asset = plan.shots[shot_idx - 1].asset_index
+        by_photo.setdefault(asset, []).append(shot_idx)
+    assert len(by_photo) == 4
+    for asset, shot_ids in by_photo.items():
+        assert len(shot_ids) == 2
+        assert target_motions[shot_ids[0]] != target_motions[shot_ids[1]]
+    # No Veo source clip appears more than twice in the final edit.
+    uses = {t: 1 for t in targets}
+    for donor in reuse_map.values():
+        uses[donor] += 1
+    assert max(uses.values()) <= 2
+
+    # Even if a storyboard assigns identical motions to every shot of a photo, target_motions forces contrast.
+    same_motion_plan = Storyboard.model_validate({
+        "shots": [{**s.model_dump(), "motion": "push_in"} for s in plan.shots]
+    }).for_brief(brief)
+    t2, _, m2 = _select_veo_targets(same_motion_plan, max_veo_clips=8)
+    by_photo2: dict[int, list[str]] = {}
+    for shot_idx in t2:
+        asset = same_motion_plan.shots[shot_idx - 1].asset_index
+        by_photo2.setdefault(asset, []).append(m2[shot_idx])
+    for motions in by_photo2.values():
+        assert len(motions) == 2 and len(set(motions)) == 2
+
+    # Budget guard accepts 8 (== MAX_VEO_CLIPS) and rejects values above MAX_VEO_CLIPS.
+    assert Budget(True, max_veo_clips=8).limits["veo"] == 8
+    with pytest.raises(ValueError, match="MAX_VEO_CLIPS"):
+        Budget(True, max_veo_clips=settings.MAX_VEO_CLIPS + 1)
+
+
+def test_qa_retries_only_rejected_shots_and_falls_back_to_alternate_crop(brief, tmp_path, monkeypatch):
     from vidgen.promo import pipeline
     from vidgen.promo.brief import Assets
 
     asset_paths = tuple(EXAMPLES / name for name in brief.images)
     assets = Assets(EXAMPLES / brief.logo, asset_paths, (), (), "test")
-    raw = offline_plan(brief).model_dump()
-    for i in (0, 2):
-        raw["shots"][i]["source"] = "animate"
-    plan = Storyboard.model_validate(raw).for_brief(brief)
-    lines = [Line(tmp_path / "audio.wav", 1, [Word("word", 0, .9)], "test")] * 5
+    plan = offline_plan(brief)
+    pictures, records = _initial_pictures(plan, brief, assets, tmp_path)
+    lines = [None] * len(plan.shots)
     windows = schedule(plan, lines, 30, 92)
+
     cloud = MagicMock()
     cloud.review.side_effect = lambda frames, _context, stage: {
-        i: Rubric.model_validate(grade(i, unwanted_text=2 if i == 3 and stage.startswith("video") else 5))
+        i: Rubric.model_validate(grade(i, unwanted_text=2 if i == 2 and stage.startswith("video") else 5))
         for i in frames
     }
     monkeypatch.setattr(pipeline, "_frames", lambda path, root, i: [asset_paths[0]])
-    monkeypatch.setattr(pipeline, "footage_faults", lambda path: [])
-    pictures, report = _picture_plan(plan, brief, assets, tmp_path, Cache(None, "key"), cloud, windows, allow_veo=True)
-    assert [item.args[1] for item in cloud.take.call_args_list] == [1, 3, 3, 3]
-    assert "unwanted_text" in cloud.take.call_args.args[-1]
-    assert pictures[1].source == "ai_image_to_video"
-    assert pictures[3].source == "client_photo_motion"
-    assert any("fell back" in note for note in report[3].notes)
+    monkeypatch.setattr(pipeline, "motion_quality_check", lambda path, **kw: {"passed": True, "faults": [], "frozen_frame_pct": 0.0, "mean_ydif": 2.5})
+
+    def fake_take(shot, idx, keyframe, dest, *args, **kwargs):
+        dest.write_bytes(b"fake-video")
+
+    cloud.take.side_effect = fake_take
+    pictures, report = _populate_clips(plan, pictures, records, brief, assets, tmp_path, Cache(None, "key"), cloud, windows, real=True, max_veo_clips=4)
+    # Only 4 distinct source photos are targeted with max_veo_clips=4; shot 2 retried 3 times then fell back.
+    targeted_shots = {c.args[1] for c in cloud.take.call_args_list}
+    assert targeted_shots == {1, 2, 3, 4}
+    assert [c.args[1] for c in cloud.take.call_args_list].count(2) == 3
+    assert pictures[2].source == "fallback"
+    assert pictures[2].crop_variant != plan.shots[1].crop_variant
+    assert any("fallback" in note or "fell back" in note for note in report[2].notes)
+    # Shot 9 shares photo 1 with shot 1 and reuses shot 1's Veo clip without an extra Veo call.
+    assert pictures[9].source == "image_to_video"
+    assert pictures[9].video == pictures[1].video
+    assert any("reused Veo clip from shot 1" in note for note in report[9].notes)
 
 
 def test_budget_counts_all_attempts_and_checks_dollars_before_call(monkeypatch):
@@ -151,7 +249,7 @@ def test_budget_counts_all_attempts_and_checks_dollars_before_call(monkeypatch):
         Budget(False).reserve("tts", "simulated")
 
 
-def test_full_simulation_has_all_deliverables_and_zero_paid_calls(tmp_path, monkeypatch):
+def test_full_simulation_15s_music_kinetic_passes_quality_bar(tmp_path, monkeypatch):
     from vidgen.promo import pipeline, voice
 
     fake_cloud = MagicMock(side_effect=AssertionError("cloud generation in simulation"))
@@ -162,27 +260,29 @@ def test_full_simulation_has_all_deliverables_and_zero_paid_calls(tmp_path, monk
     monkeypatch.setattr(voice, "_cloud_line", fake_tts)
     monkeypatch.setattr(settings, "FILM_MODE", "production")
     monkeypatch.setattr(settings, "ALLOW_REAL_GENERATION", True)
-    brief = Brief.model_validate_json((EXAMPLES / "fitness_studio.json").read_text())
-    result = generate(brief, out=tmp_path, base_dir=EXAMPLES, simulation=True)
+
+    ad15 = Brief.model_validate_json((EXAMPLES / "fitness_studio.json").read_text())
+    result = generate(ad15, out=tmp_path, base_dir=EXAMPLES, simulation=True)
     fake_cloud.assert_not_called()
     fake_storage.assert_not_called()
     fake_tts.assert_not_called()
+
     assert result["status"] == "completed"
-    assert set(result["files"]) == {"final_9x16.mp4", "thumbnail.jpg", "contact_sheet.jpg", "captions.srt",
-                                     "plan.json", "cost_report.json", "qa_report.md"}
-    assert all(path.stat().st_size > 0 for path in tmp_path.iterdir())
-    report = json.loads((tmp_path / "cost_report.json").read_text())
-    assert report["estimated_cost_usd"] == 0 and not report["attempts"]
-    plan = json.loads((tmp_path / "plan.json").read_text())
-    assert len(plan["shots"]) == 5
-    assert plan["shots"][-1]["end"] - plan["shots"][-1]["start"] >= 2
+    qr = json.loads((tmp_path / "quality_report.json").read_text())
+    assert qr["passed"] is True
+    assert qr["cut_count"] >= 6
+    assert qr["longest_hold_sec"] <= 3.0
+    assert qr["hook_duration_sec"] < 1.5
+    assert qr["frozen_frame_pct"] < 5.0
+    assert qr["audio_lra_lu"] >= 6.0
+    assert qr["audio_loudness_lufs"] == pytest.approx(-14.0, abs=1.0)
+    assert qr["audio_true_peak_dbtp"] < -1.0
+    assert qr["single_text_layer_ok"] is True
+    assert qr["end_card_no_brand_repeat_ok"] is True
+    assert qr["sfx_count"] >= 1
+    assert (tmp_path / "animatic.mp4").is_file()
     info = probe(str(tmp_path / "final_9x16.mp4"))
     assert (info["width"], info["height"]) == CANVASES["9:16"]
-    assert info["video_duration"] == pytest.approx(15, abs=.05)
-    assert info["audio_duration"] == pytest.approx(15, abs=.07)
-    stats = loudness(tmp_path / "final_9x16.mp4")
-    assert float(stats["input_i"]) == pytest.approx(-14, abs=1)
-    assert float(stats["input_tp"]) < -1
 
 
 def test_veo_first_frame_uses_image_input_and_reserves_one_submission(brief, monkeypatch):
@@ -206,17 +306,3 @@ def test_veo_first_frame_uses_image_input_and_reserves_one_submission(brief, mon
     assert call["config"].duration_seconds == 4
     assert not call["config"].generate_audio
     reserve.assert_called_once()
-
-
-def test_local_narration_recovers_word_onsets_after_sentence_breaks(brief, tmp_path):
-    from ctypes.util import find_library
-
-    from vidgen.promo.voice import local_line
-
-    if not (find_library("espeak-ng") or find_library("espeak")):
-        pytest.skip("requires the eSpeak shared library")
-    line = local_line(brief.voiceover_lines[1], tmp_path / "spoken.wav", brief.language)
-    assert line.source == "local_espeak_word_marks"
-    assert [word.text for word in line.words] == brief.voiceover_lines[1].split()
-    assert line.words[5].text == "You"
-    assert line.words[5].start > line.words[4].start

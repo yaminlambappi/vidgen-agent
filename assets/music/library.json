@@ -9,6 +9,8 @@
       "calm",
       "coffee"
     ],
+    "build_at_sec": 7.83,
+    "drop_at_sec": 18.26,
     "source": "Original procedural composition, scripts/make_demo_media.py",
     "license": "CC0-1.0"
   },
@@ -22,6 +24,8 @@
       "fitness",
       "bold"
     ],
+    "build_at_sec": 5.81,
+    "drop_at_sec": 13.55,
     "source": "Original procedural composition, scripts/make_demo_media.py",
     "license": "CC0-1.0"
   },
@@ -35,6 +39,8 @@
       "clean",
       "tech"
     ],
+    "build_at_sec": 6.43,
+    "drop_at_sec": 15.0,
     "source": "Original procedural composition, scripts/make_demo_media.py",
     "license": "CC0-1.0"
   }

@@ -62,7 +62,19 @@ class Settings:
     PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
     PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "us")
     PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "gemini-3.1-flash-image")
+    PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "veo-3.1-generate-001")
+    PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "gemini-2.5-flash-tts")
     PROMO_CHIRP_VOICE = os.getenv("PROMO_CHIRP_VOICE", "")
+    PROMO_VOICE_OPTIONS = tuple(
+        v.strip() for v in os.getenv(
+            "PROMO_VOICE_OPTIONS",
+            "Chirp3-HD-Aoede,Chirp3-HD-Fenrir,Chirp3-HD-Kore",
+        ).split(",") if v.strip()
+    )
+    PROMO_STYLE_DIRECTION = os.getenv(
+        "PROMO_STYLE_DIRECTION",
+        "Speak naturally and conversationally with subtle breath pauses, grounded warmth, and zero announcer cliché.",
+    )
     PROMO_TIMED_VOICE = os.getenv("PROMO_TIMED_VOICE", "")
     PROMO_VEO_TIMEOUT_SECONDS = int(os.getenv("PROMO_VEO_TIMEOUT_SECONDS", "360"))
     PROMO_QA_THRESHOLD = float(os.getenv("PROMO_QA_THRESHOLD", "3.5"))
