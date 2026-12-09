@@ -86,6 +86,36 @@ def choose_upscale_model(names: list[str]) -> str | None:
     return found[0] if found else None
 
 
+def _image_bytes(response) -> tuple[bytes | None, str]:
+    """Pull the first real image out of a Gemini response, plus any text the model sent instead."""
+    notes: list[str] = []
+    images: list[tuple[bool, bytes]] = []
+    parts = list(getattr(response, "parts", None) or [])
+    for candidate in getattr(response, "candidates", None) or []:
+        reason = getattr(candidate, "finish_reason", None)
+        if reason:
+            notes.append(f"finish={reason}")
+        content = getattr(candidate, "content", None)
+        parts.extend(getattr(content, "parts", None) or [])
+    seen: set[int] = set()
+    for part in parts:
+        if id(part) in seen:
+            continue
+        seen.add(id(part))
+        text = getattr(part, "text", None)
+        if text:
+            notes.append(str(text).replace("\n", " ")[:160])
+        blob = getattr(part, "inline_data", None)
+        data = getattr(blob, "data", None) if blob is not None else None
+        mime = (getattr(blob, "mime_type", None) or "") if blob is not None else ""
+        if data and (not mime or mime.startswith("image/")):
+            images.append((bool(getattr(part, "thought", False)), data))
+    if images:
+        images.sort(key=lambda item: item[0])
+        return images[0][1], ""
+    return None, " ".join(notes)[:240] or "image model returned no image"
+
+
 def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str) -> None:
     from google.genai import types
 
@@ -95,43 +125,53 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
     provider = "imagen" if model.startswith("imagen-") else "gemini_image"
     budget.reserve(provider, operation)
 
-    def _once():
+    def _once(attempt: int):
         if model.startswith("imagen-"):
             return gemini.models.generate_images(
                 model=model, prompt=prompt,
                 config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9", output_mime_type="image/jpeg"),
             )
-        return gemini.models.generate_content(
-            model=model, contents=prompt,
-            config=types.GenerateContentConfig(
-                response_modalities=["TEXT", "IMAGE"],
-                max_output_tokens=4096,
-                image_config=types.ImageConfig(aspect_ratio="16:9", image_size=settings.CINEMATIC_IMAGE_SIZE),
-            ),
+        # 2K is requested first. Later attempts drop the size and disable thinking so the image is not crowded out.
+        image_config = {"aspect_ratio": "16:9"}
+        if attempt < 3 and settings.CINEMATIC_IMAGE_SIZE:
+            image_config["image_size"] = settings.CINEMATIC_IMAGE_SIZE
+        config = dict(
+            response_modalities=["TEXT", "IMAGE"],
+            max_output_tokens=8192,
+            image_config=types.ImageConfig(**image_config),
         )
+        if attempt < 3:
+            config["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return gemini.models.generate_content(model=model, contents=prompt, config=types.GenerateContentConfig(**config))
 
-    response = None
     last = "no attempt"
     for attempt in range(1, 5):
         try:
-            response = _once()
-            break
+            response = _once(attempt)
         except Exception as exc:
-            if classify_error(exc) == "deterministic":
+            if classify_error(exc) == "deterministic" and "thinking" not in str(exc).lower():
                 raise
             last = str(exc)[:200]
             if attempt == 4:
                 raise RateLimitExhausted(provider, model, operation, attempt, last) from exc
-            print(f"[keyframe] {operation} waiting 20s", flush=True)
+            print(f"[keyframe] {operation} waiting 20s ({last})", flush=True)
             time.sleep(20)
-    if model.startswith("imagen-"):
-        dest.write_bytes(response.generated_images[0].image.image_bytes)
-        return
-    for part in response.parts or []:
-        if not part.thought and part.inline_data and (part.inline_data.mime_type or "").startswith("image/"):
-            dest.write_bytes(part.inline_data.data)
+            continue
+        if model.startswith("imagen-"):
+            images = getattr(response, "generated_images", None) or []
+            data = images[0].image.image_bytes if images and images[0].image else None
+            note = "" if data else "imagen returned no image"
+        else:
+            data, note = _image_bytes(response)
+        if data:
+            dest.write_bytes(data)
             return
-    raise RuntimeError("image model returned no image")
+        last = note
+        if attempt == 4:
+            raise RateLimitExhausted(provider, model, operation, attempt, last)
+        print(f"[keyframe] {operation} waiting 20s ({last})", flush=True)
+        time.sleep(20)
+    raise RateLimitExhausted(provider, model, operation, 4, last)
 
 
 def render_veo_take(veo, storage, budget, *, prompt: str, dest: Path, remote: str, shot_id: str,

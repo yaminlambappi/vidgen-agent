@@ -182,7 +182,43 @@ def test_paid_keyframe_creates_the_output_directory(tmp_path):
     assert dest.read_bytes() == b"not-a-real-jpeg"
 
 
-def test_image_rate_limit_reserves_one_call(monkeypatch, tmp_path):
+def test_missing_image_is_retried(monkeypatch, tmp_path):
+    from vidgen.cinematic import providers
+
+    calls = {"n": 0}
+
+    class _Blob:
+        mime_type = "image/jpeg"
+        data = b"jpeg-bytes"
+
+    class _Text:
+        thought = False
+        text = "no picture this time"
+        inline_data = None
+
+    class _Picture:
+        thought = False
+        text = None
+        inline_data = _Blob()
+
+    class _Models:
+        def generate_content(self, **_kwargs):
+            calls["n"] += 1
+
+            class _Response:
+                candidates = []
+                parts = [_Text()] if calls["n"] == 1 else [_Picture()]
+
+            return _Response()
+
+    class _Client:
+        models = _Models()
+
+    monkeypatch.setattr(providers.time, "sleep", lambda _seconds: None)
+    dest = tmp_path / "shot.jpg"
+    providers.generate_keyframe(_Client(), MagicMock(), "gemini-3.1-flash-image", "a still", dest, "keyframe/1/2")
+    assert calls["n"] == 2
+    assert dest.read_bytes() == b"jpeg-bytes"
     from vidgen.cinematic import providers
 
     calls = {"n": 0}
