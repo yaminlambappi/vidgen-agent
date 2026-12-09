@@ -167,18 +167,6 @@ def headline_overlay(brief: Brief, assets: Assets, shot: Shot, size: tuple[int, 
     for index, row in enumerate(rows):
         draw.text((left + inside + edge, y + round(inside*.66) + step*index), row,
                   font=font, fill=ink(palette.primary), anchor="lt")
-    if shot.beat == "proof" and not brief.headlines and shot.headline.casefold() != brief.offer.casefold():
-        only_offer = shot.headline == "See the offer"
-        if only_offer:
-            draw.rectangle((left, y, left + block_width, y + block_height), fill=(0, 0, 0, 0))
-        offer_y = y if only_offer else y - round(unit * .12)
-        offer_font, offer_rows, offer_step = _fit(brief.offer, max_width, round(unit*.095), round(unit*.032))
-        offer_w = min(width, math.ceil(max(offer_font.getlength(row) for row in offer_rows)) + 2*inside)
-        draw.rounded_rectangle((left, offer_y, left+offer_w, offer_y+offer_step*len(offer_rows)+inside),
-                               radius=round(unit*.012), fill=palette.accent)
-        for index, text in enumerate(offer_rows):
-            draw.text((left+inside, offer_y+inside//2+offer_step*index), text,
-                      font=offer_font, fill=ink(palette.accent), anchor="lt")
     image.save(dest)
 
 
