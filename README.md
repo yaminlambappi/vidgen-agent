@@ -1,39 +1,65 @@
-# School of Sufi
+# Sci-Fi Film Agent
 
-One reflection in. One 30-second munajat out.
+One premise in. One widescreen sci-fi short (30 to 60 seconds) out.
 
-`POST /generate` accepts a single field, `thought`. The engine turns it into one prayer in one visual world: six Bangla beats, five seconds each. A plan that is not one film never reaches Veo or Cloud Text-to-Speech. After the pictures exist, representative frames are checked. After the mux, the master is checked. A failure retries once where a retry can help, then stops. Nothing is uploaded until that master passes.
+The pipeline follows one fixed path, used by both `cli.py` and `POST /generate`:
 
-Veo 3.1 can only generate 4, 6, or 8 second clips. Each shot is generated at 6 seconds and trimmed from the first frame to 5. The six fitted shots are stored at `sufi/{job_id}/shots/shot_N.mp4`. The master is `sufi/{job_id}/final_short.mp4`. Veo's raw takes stay under `sufi/{job_id}/shot_N/`.
+1. **Plan** (`vidgen/scifi/scifi_planner.py`): Gemini writes the film as a director would, in the enforced JSON schema (`title`, `logline`, `soundscape_theme`, `shots[]` with `shot_id`, `duration_sec`, `camera_angle`, `narration_en`, `veo_prompt`, `sfx_cue`). A plan is rejected, and rewritten once, if it breaks any of these rules:
+   - shots are 5 or 10 seconds and add up to the film length;
+   - shot 1 is an establishing wide, a push-in comes before the first close-up, and the last shot is a reveal;
+   - narration fits inside its shot (at most 9 words for a 5 s shot, 20 for a 10 s shot);
+   - prompts never ask for vertical framing or on-screen text.
 
-The default voice is `bn-IN-Wavenet-D` at speaking rate `0.72` and pitch `-6`. Those are settings (`TTS_VOICE`, `TTS_LANGUAGE`, `TTS_SPEAKING_RATE`, `TTS_PITCH`, `TTS_MAWLA_BREAK_MS`). In production the heard audio is transcribed, and a reading of মাওলা as মৌলা is rejected. The voice id is not treated as proof of how the line feels.
+   Every Veo prompt is locked to the widescreen frame and camera, the house lighting and composition, and the mandatory suffix. Any `--no ...` terms become Veo's `negative_prompt`. A director's review then checks continuity and the reveal before anything is generated.
+2. **Voice** (`scifi_engine.py`): Cloud TTS (`en-US-Neural2-D`, rate 0.88, pitch -4 st) speaks each line. The narrator chain is EQ, heavy compression, and a subtle room. The comms chain is `highpass=f=150, lowpass=f=3800`, compression, and a helmet slap. Voice runs before any picture: a line that overruns its shot stops the job before Veo is paid.
+3. **Pictures**: Veo 3.1 at 16:9. A 5 s shot is a 6 s take trimmed from its first frame; a 10 s shot is an 8 s take retimed to 10 s. Each shot is conformed to the 16:9 canvas at 24 fps (2.39:1 is cropped and letterboxed inside it). Local frame checks run, plus a Gemini vision review in production. A shot that fails is reshot once; a second failure stops the job.
+4. **Sound** (`scifi_engine.py`):
+   - OST: a seeded drone built from `soundscape_theme`, or `SCIFI_SCORE_PATH` if that is set.
+   - SFX: procedural layers named by each `sfx_cue` (impact, horn, wind, hiss, hum, signal, static, heartbeat, rumble, alarm, shimmer), each starting on its shot's cut.
+   - Mix: every stem is peak-normalized, then voice is set to -3 dB, the score to -10 dB (ducked to exactly -16 dB under each spoken line), and SFX to -9 dB. The master is limited to -1.5 dBFS.
+5. **Render** (`scifi_render.py`): hard cuts, HUD captions (monospace caps, soft cyan or yellow, faint shadow) in the lower third of the picture, and one final x264 encode. The master is refused unless it is exactly 16:9 at the configured resolution, 24 fps, square pixels, the right length, with every line heard, no black frames, no clipping, and captions timed to the voice.
+
+## Determinism
+
+The job id is a hash of the premise, length, seed, frame, resolution, and models. One seed (`SCIFI_SEED` or `--seed`) drives Gemini, Veo, and every procedural sound, so the same inputs give the same film. In simulation the rerun is byte-identical. Change the seed to get a new take.
 
 ## Run
 
 ```bash
-python cli.py --thought "Sincerity is the hidden root of remembrance." --no-publish
+python cli.py --premise "A buried alien ring wakes and calls its finders by name." --duration 40 --seed 2049
 ```
-
-`--no-publish` renders the file and skips YouTube. Omit it when the upload credentials below are set.
 
 ```bash
 curl -X POST http://localhost:8000/generate \
   -H 'content-type: application/json' \
-  -d '{"thought":"Sincerity is the hidden root of remembrance."}'
+  -d '{"premise":"A buried alien ring wakes and calls its finders by name.","duration_seconds":40}'
 ```
 
-Without `FILM_MODE=production` and `ALLOW_REAL_GENERATION=true`, the picture is a local moving plate and the voice is a quiet tone, so the path can be checked without spending credits. Production calls Gemini, Veo, Cloud Text-to-Speech, and a second look at the frames and the transcript.
+Without `FILM_MODE=production` and `ALLOW_REAL_GENERATION=true`, the plan is a built-in film, the pictures are moving plates, and the voice is a tone. That way the whole path, including every gate, can be checked without spending credits.
 
-## Publish
+## Output
 
-Set these to post after a successful file:
+Locally the files are under `$VIDGEN_WORK_ROOT/scifi/{job_id}/`. In GCS:
 
-- `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET`, `YOUTUBE_REFRESH_TOKEN`
-- `YOUTUBE_PRIVACY` — `unlisted` unless you set `public` or `private`
-- `SOCIAL_WEBHOOK_URL` — receives the mp4 as multipart form data
+- `gs://<BUCKET>/scifi/{job_id}/plan.json`
+- `gs://<BUCKET>/scifi/{job_id}/shots/shot_{index}.mp4` (shot cache)
+- `gs://<BUCKET>/scifi/{job_id}/audio/master_mix.wav` (plus `voice.wav`, `score.wav`, `sfx.wav`)
+- `gs://<BUCKET>/scifi/{job_id}/final_film.mp4`
 
-A target that is not configured is skipped. A target that is configured and fails leaves the mp4 on disk and returns an error.
+Shots and the plan are uploaded as they are made. A production rerun of the same job reuses the cached plan and any cached shots, so a failure in shot 5 does not pay again for shots 1 to 4.
 
-## Cost ceilings
+## Settings
 
-`MAX_VEO_CALLS` (12), `MAX_TTS_CALLS` (8), and `MAX_GEMINI_CALLS` (6). The job stops before a call that would pass the ceiling. A 30-second short spends 6 Veo calls, and one more for each shot that has to be filmed again.
+| Variable | Default | |
+|---|---|---|
+| `SCIFI_FRAME` | `2.39:1` | or `16:9` |
+| `SCIFI_RESOLUTION` | `1080p` | or `4k` (3840x2160) |
+| `SCIFI_DURATION` | `30` | 30 to 60 in 5 s steps |
+| `SCIFI_SEED` | `2049` | |
+| `SCIFI_VOICE_FX` | `narrator` | or `comms` |
+| `SCIFI_CAPTION_COLOR` | `cyan` | or `yellow` |
+| `SCIFI_SCORE_PATH` | | optional OST file, looped to length |
+| `TTS_VOICE` | `en-US-Neural2-D` | |
+| `VEO_RESOLUTION` | `1080p` | Veo take resolution; 4K output is upscaled from it |
+
+Cost ceilings per job: `MAX_VEO_CALLS` (18), `MAX_TTS_CALLS` (14), `MAX_GEMINI_CALLS` (6). The job stops before a call that would pass a ceiling.

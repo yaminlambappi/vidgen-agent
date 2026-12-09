@@ -15,6 +15,9 @@ class VideoGenerator(ABC):
         reference_assets: List[dict] | None = None,
         aspect_ratio: str = "16:9",
         generate_audio: bool = False,
+        negative_prompt: str = "",
+        seed: int | None = None,
+        resolution: str = "",
     ) -> GenerationJob:
         pass
 

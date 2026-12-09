@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from google.cloud import storage as gcs
 from vidgen.providers.base import StorageProvider
@@ -79,7 +80,7 @@ class CloudStorageProvider(StorageProvider):
 class MockStorageProvider(StorageProvider):
     def upload(self, local_path: str, remote_path: str) -> str:
         uri = remote_path if remote_path.startswith("gs://") else f"gs://mock/{remote_path}"
-        print(f"[MOCK] upload {local_path} -> {uri}")
+        print(f"[MOCK] upload {local_path} -> {uri}", file=sys.stderr)
         return uri
 
     def download(self, remote_path: str, local_path: str) -> None:

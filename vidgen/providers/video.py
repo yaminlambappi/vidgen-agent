@@ -28,16 +28,22 @@ class VeoVideoGenerator(VideoGenerator):
         self.model = settings.VEO_MODEL  # veo-3.1-generate-001
 
     def _build_config(self, duration_seconds: int, output_uri: str, reference_assets: Iterable[dict] = (),
-                      aspect_ratio: str = "16:9", generate_audio: bool = False):
+                      aspect_ratio: str = "16:9", generate_audio: bool = False,
+                      negative_prompt: str = "", seed: Optional[int] = None, resolution: str = ""):
         args = dict(
             aspect_ratio=aspect_ratio or "16:9",
             duration_seconds=duration_seconds,
             number_of_videos=1,
             output_gcs_uri=output_uri,
-            # Film pipeline keeps Veo audio off and mixes TTS/score in FFmpeg.
-            # Reels talking-head shots may enable native audio for lip-sync.
+            # Veo audio stays off; voice, score, and SFX are mixed in FFmpeg.
             generate_audio=bool(generate_audio),
         )
+        if negative_prompt:
+            args["negative_prompt"] = negative_prompt
+        if seed is not None:
+            args["seed"] = int(seed)
+        if resolution:
+            args["resolution"] = resolution
         references = []
         for asset in reference_assets:
             uri = asset.get("uri", "")
@@ -96,7 +102,9 @@ class VeoVideoGenerator(VideoGenerator):
 
     def generate_shot(self, prompt: str, output_uri: str, duration: int = 8,
                       project_id: str = "", shot_id: str = "", reference_assets: Iterable[dict] = (),
-                      aspect_ratio: str = "16:9", generate_audio: bool = False, **_) -> GenerationJob:
+                      aspect_ratio: str = "16:9", generate_audio: bool = False,
+                      negative_prompt: str = "", seed: Optional[int] = None, resolution: str = "",
+                      **_) -> GenerationJob:
         if not output_uri.endswith("/"):
             output_uri += "/"
         # When reference images are supplied (reference_to_video mode),
@@ -112,6 +120,9 @@ class VeoVideoGenerator(VideoGenerator):
             dur, output_uri, reference_assets,
             aspect_ratio=aspect_ratio or "16:9",
             generate_audio=generate_audio,
+            negative_prompt=negative_prompt,
+            seed=seed,
+            resolution=resolution,
         )
 
         def _submit() -> GenerationJob:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# School of Sufi — deploy the /generate API to Cloud Run
+# Sci-Fi Film Agent — deploy the /generate API to Cloud Run
 #
 # Prerequisites:
 #   gcloud CLI authenticated with a principal that has:
@@ -22,7 +22,7 @@ IMAGE="gcr.io/${GOOGLE_CLOUD_PROJECT}/vidgen:latest"
 SA="${SERVICE_ACCOUNT_EMAIL:-vidgen-runner@${GOOGLE_CLOUD_PROJECT}.iam.gserviceaccount.com}"
 
 echo "================================================================"
-echo "School of Sufi"
+echo "Sci-Fi Film Agent"
 echo "  project  : ${GOOGLE_CLOUD_PROJECT}"
 echo "  region   : ${REGION}"
 echo "  image    : ${IMAGE}"
@@ -44,8 +44,8 @@ gcloud run deploy "${SERVICE_NAME}" \
   --project "${GOOGLE_CLOUD_PROJECT}" \
   --service-account "${SA}" \
   --set-env-vars "FILM_MODE=production,ALLOW_REAL_GENERATION=true,GOOGLE_CLOUD_PROJECT=${GOOGLE_CLOUD_PROJECT},GCS_BUCKET=${GCS_BUCKET},GOOGLE_CLOUD_LOCATION=${REGION}" \
-  --memory 2Gi \
-  --cpu 2 \
+  --memory 8Gi \
+  --cpu 4 \
   --timeout 3600 \
   --max-instances 5 \
   --allow-unauthenticated
