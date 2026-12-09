@@ -10,6 +10,7 @@ _LOCK = Lock()
 _AUDIO_SYNCHRONOUS = 2
 _DONT_EXIT = 0x8000
 _UTF8_SSML = 0x11
+_WORD = 1
 _MARK = 3
 
 
@@ -46,6 +47,7 @@ def _engine():
 def synthesize(tokens, path, choices):
     audio = bytearray()
     marks = {}
+    onsets = {}
 
     @_Callback
     def collect(samples, count, events):
@@ -57,11 +59,21 @@ def synthesize(tokens, path, choices):
                 event = events[index]
                 if event.kind == _MARK:
                     marks[event.identifier.name.decode()] = event.milliseconds / 1000
+                elif event.kind == _WORD:
+                    onsets.setdefault(event.position - 1, event.milliseconds / 1000)
                 index += 1
         return 0
 
-    marked = " ".join(f'<mark name="w{i}"/>{escape(word)}' for i, word in enumerate(tokens))
-    script = f'<speak>{marked}<mark name="end"/></speak>'.encode("utf-8")
+    marked = "<speak>"
+    spans = []
+    for index, word in enumerate(tokens):
+        marked += f'<mark name="w{index}"/>'
+        start = len(marked)
+        marked += escape(word)
+        spans.append((start, len(marked)))
+        if index < len(tokens) - 1:
+            marked += " "
+    script = (marked + '<mark name="end"/></speak>').encode("utf-8")
     with _LOCK:
         library, rate = _engine()
         if not any(library.espeak_SetVoiceByName(choice.encode()) == 0 for choice in choices):
@@ -79,4 +91,10 @@ def synthesize(tokens, path, choices):
         output.setsampwidth(2)
         output.setframerate(rate)
         output.writeframes(audio)
+    for i, (start, end) in enumerate(spans):
+        word_mark = f"w{i}"
+        if word_mark not in marks:
+            hits = [onset for pos, onset in onsets.items() if start <= pos < end]
+            if hits:
+                marks[word_mark] = min(hits)
     return len(audio) / (2 * rate), marks

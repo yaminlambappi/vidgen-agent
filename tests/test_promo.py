@@ -206,3 +206,17 @@ def test_veo_first_frame_uses_image_input_and_reserves_one_submission(brief, mon
     assert call["config"].duration_seconds == 4
     assert not call["config"].generate_audio
     reserve.assert_called_once()
+
+
+def test_local_narration_recovers_word_onsets_after_sentence_breaks(brief, tmp_path):
+    from ctypes.util import find_library
+
+    from vidgen.promo.voice import local_line
+
+    if not (find_library("espeak-ng") or find_library("espeak")):
+        pytest.skip("requires the eSpeak shared library")
+    line = local_line(brief.voiceover_lines[1], tmp_path / "spoken.wav", brief.language)
+    assert line.source == "local_espeak_word_marks"
+    assert [word.text for word in line.words] == brief.voiceover_lines[1].split()
+    assert line.words[5].text == "You"
+    assert line.words[5].start > line.words[4].start
