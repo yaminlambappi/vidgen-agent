@@ -1,0 +1,36 @@
+{
+  "business_name": "Cadence Vale",
+  "product_or_service": "Small-group strength classes",
+  "offer": "First strength class for $12",
+  "target_audience": "Beginners looking for guided strength training",
+  "tone": "Bold energetic",
+  "cta_text": "Book your first class",
+  "cta_url": "https://cadencevale.example",
+  "brand_colors": {
+    "primary": "#172424",
+    "secondary": "#42574f",
+    "accent": "#d6ed91"
+  },
+  "logo": "media/fitness-logo.png",
+  "images": [
+    "media/fitness-1.jpg",
+    "media/fitness-2.jpg",
+    "media/fitness-3.jpg",
+    "media/fitness-4.jpg"
+  ],
+  "duration": 15,
+  "voiceover_lines": [
+    "Start where you are.",
+    "Unsure where to start with weights?",
+    "Try a small-group strength class at Cadence Vale.",
+    "Your first class is twelve dollars.",
+    "Book your first class."
+  ],
+  "headlines": [
+    "Start where you are",
+    "New to strength training?",
+    "Small-group strength classes",
+    "First class for $12",
+    "Book your first class"
+  ]
+}

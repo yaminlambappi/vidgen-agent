@@ -1,0 +1,39 @@
+{
+  "business_name": "Tandem Glint",
+  "product_or_service": "Project planning board",
+  "offer": "Try the planning board free for 14 days",
+  "target_audience": "Small creative teams coordinating project handoffs",
+  "tone": "Modern playful",
+  "cta_text": "Start a free trial",
+  "cta_url": "https://tandemglint.example",
+  "brand_colors": {
+    "primary": "#1a214f",
+    "secondary": "#344886",
+    "accent": "#8fe9da"
+  },
+  "logo": "media/saas-logo.png",
+  "images": [
+    "media/saas-1.jpg",
+    "media/saas-2.jpg",
+    "media/saas-3.jpg",
+    "media/saas-4.jpg"
+  ],
+  "duration": 15,
+  "aspect_ratios": [
+    "16:9"
+  ],
+  "voiceover_lines": [
+    "Where’s that task?",
+    "Handoffs get scattered across messages and tabs.",
+    "Put the plan on one board with Tandem Glint.",
+    "Try it free for fourteen days.",
+    "Start your free trial."
+  ],
+  "headlines": [
+    "Where’s that task?",
+    "Scattered handoffs",
+    "Plan on one board",
+    "Free for 14 days",
+    "Start a free trial"
+  ]
+}

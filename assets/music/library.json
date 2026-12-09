@@ -1,0 +1,41 @@
+[
+  {
+    "title": "Warm Window",
+    "file": "warm-window.flac",
+    "bpm": 92,
+    "mood": [
+      "warm",
+      "premium",
+      "calm",
+      "coffee"
+    ],
+    "source": "Original procedural composition, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  },
+  {
+    "title": "Forward Motion",
+    "file": "forward-motion.flac",
+    "bpm": 124,
+    "mood": [
+      "urgent",
+      "energetic",
+      "fitness",
+      "bold"
+    ],
+    "source": "Original procedural composition, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  },
+  {
+    "title": "Open Tabs",
+    "file": "open-tabs.flac",
+    "bpm": 112,
+    "mood": [
+      "playful",
+      "modern",
+      "clean",
+      "tech"
+    ],
+    "source": "Original procedural composition, scripts/make_demo_media.py",
+    "license": "CC0-1.0"
+  }
+]

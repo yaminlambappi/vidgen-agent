@@ -1,0 +1,41 @@
+{
+  "business_name": "Morrow Finch",
+  "product_or_service": "Espresso & fresh pastries",
+  "offer": "An oat latte and a fresh pastry, together for $7",
+  "target_audience": "Neighborhood commuters looking for breakfast",
+  "tone": "Warm premium",
+  "cta_text": "Plan your coffee stop",
+  "cta_url": "https://morrowfinch.example",
+  "brand_colors": {
+    "primary": "#291913",
+    "secondary": "#643b2c",
+    "accent": "#ffcc8d"
+  },
+  "logo": "media/coffee-logo.png",
+  "images": [
+    "media/coffee-1.jpg",
+    "media/coffee-2.jpg",
+    "media/coffee-3.jpg",
+    "media/coffee-4.jpg"
+  ],
+  "duration": 30,
+  "aspect_ratios": [
+    "9:16",
+    "16:9",
+    "1:1"
+  ],
+  "voiceover_lines": [
+    "Coffee can wait?",
+    "Some mornings move too fast. You rush out the door, miss breakfast, and start the day on empty.",
+    "Take a moment at Morrow Finch. Order a smooth oat latte and pair it with a fresh pastry.",
+    "Make it a morning ritual. Your oat latte and pastry come together for seven dollars.",
+    "Plan your next coffee stop at Morrow Finch."
+  ],
+  "headlines": [
+    "Coffee can wait?",
+    "Breakfast on the run",
+    "A latte worth pausing for",
+    "Latte + pastry for $7",
+    "Plan your coffee stop"
+  ]
+}
