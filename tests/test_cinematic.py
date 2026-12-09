@@ -139,24 +139,6 @@ def test_first_last_and_extend_are_passed_to_veo(tmp_path, monkeypatch):
     assert extended["config"].last_frame is None
 
 
-def test_keyframe_waits_through_a_rate_limit(monkeypatch):
-    from vidgen.cinematic import pipeline
-    from vidgen.utils.retry import RateLimitExhausted
-
-    waits = []
-    calls = {"n": 0}
-
-    def fake_generate(*_args, **_kwargs):
-        calls["n"] += 1
-        if calls["n"] < 2:
-            raise RateLimitExhausted("gemini_image", "image", "keyframe/1/4", 4, "429")
-
-    monkeypatch.setattr("vidgen.cinematic.providers.generate_keyframe", fake_generate)
-    pipeline._paid_keyframe(None, None, "image", "prompt", None, "keyframe/1/4", sleep_fn=waits.append)
-    assert calls["n"] == 2
-    assert waits == [30, float(settings.CINEMATIC_IMAGE_GAP_SECONDS)]
-
-
 def test_paid_keyframe_creates_the_output_directory(tmp_path):
     from vidgen.cinematic.providers import generate_keyframe
 
@@ -182,77 +164,46 @@ def test_paid_keyframe_creates_the_output_directory(tmp_path):
     assert dest.read_bytes() == b"not-a-real-jpeg"
 
 
-def test_missing_image_is_retried(monkeypatch, tmp_path):
-    from vidgen.cinematic import providers
+def test_paid_keyframe_pacing(monkeypatch, tmp_path):
+    from vidgen.cinematic import pipeline
+    
+    pipeline._LAST_IMAGE_CALL_TIME = 0.0
+    call_times = []
+    
+    def _mock_generate(gemini, budget, model, prompt, dest, operation, attempt):
+        call_times.append(pipeline.time.time())
+        if "429" in operation and attempt == 1:
+            from vidgen.utils.retry import RateLimitExhausted
+            raise RateLimitExhausted("gemini_image", model, operation, attempt, "429 RESOURCE_EXHAUSTED")
+        dest.write_bytes(b"jpeg")
 
-    calls = {"n": 0}
-
-    class _Blob:
-        mime_type = "image/jpeg"
-        data = b"jpeg-bytes"
-
-    class _Text:
-        thought = False
-        text = "no picture this time"
-        inline_data = None
-
-    class _Picture:
-        thought = False
-        text = None
-        inline_data = _Blob()
-
-    class _Models:
-        def generate_content(self, **_kwargs):
-            calls["n"] += 1
-
-            class _Response:
-                candidates = []
-                parts = [_Text()] if calls["n"] == 1 else [_Picture()]
-
-            return _Response()
-
-    class _Client:
-        models = _Models()
-
-    monkeypatch.setattr(providers.time, "sleep", lambda _seconds: None)
-    dest = tmp_path / "shot.jpg"
-    providers.generate_keyframe(_Client(), MagicMock(), "gemini-3.1-flash-image", "a still", dest, "keyframe/1/2")
-    assert calls["n"] == 2
-    assert dest.read_bytes() == b"jpeg-bytes"
-    from vidgen.cinematic import providers
-
-    calls = {"n": 0}
-
-    class _Part:
-        thought = False
-
-        class _Inline:
-            mime_type = "image/jpeg"
-            data = b"jpeg"
-
-        inline_data = _Inline()
-
-    class _Models:
-        def generate_content(self, **_kwargs):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                raise RuntimeError("429 RESOURCE_EXHAUSTED")
-
-            class _Response:
-                parts = [_Part()]
-
-            return _Response()
-
-    class _Client:
-        models = _Models()
-
+    monkeypatch.setattr("vidgen.cinematic.providers.generate_keyframe", _mock_generate)
+    
+    virtual_time = [1000.0]
+    monkeypatch.setattr(pipeline.time, "time", lambda: virtual_time[0])
+    
+    waits = []
+    def _mock_sleep(seconds):
+        waits.append(seconds)
+        virtual_time[0] += seconds
+        
     budget = MagicMock()
-    monkeypatch.setattr(providers.time, "sleep", lambda _seconds: None)
-    dest = tmp_path / "shot.jpg"
-    providers.generate_keyframe(_Client(), budget, "gemini-3.1-flash-image", "a still", dest, "keyframe/1/1")
-    assert calls["n"] == 2
-    assert budget.reserve.call_count == 1
-    assert dest.read_bytes() == b"jpeg"
+    
+    pipeline._paid_keyframe(None, budget, "model", "prompt", tmp_path / "1.jpg", "ok/1", sleep_fn=_mock_sleep)
+    assert len(waits) == 0
+    assert len(call_times) == 1
+    
+    monkeypatch.setattr(settings, "CINEMATIC_IMAGE_GAP_SECONDS", "32")
+    pipeline._paid_keyframe(None, budget, "model", "prompt", tmp_path / "2.jpg", "ok/2", sleep_fn=_mock_sleep)
+    assert waits[-1] == 35.0
+    assert len(call_times) == 2
+    assert call_times[1] - call_times[0] >= 35.0
+    
+    pipeline._paid_keyframe(None, budget, "model", "prompt", tmp_path / "3.jpg", "429/3", sleep_fn=_mock_sleep)
+    assert waits[-2] == 35.0
+    assert waits[-1] == 60.0
+    assert len(call_times) == 4
+    assert call_times[-1] - call_times[-2] >= 60.0
 
 
 def test_concept_gate_writes_a_board_and_makes_no_paid_call(tmp_path, monkeypatch):

@@ -116,7 +116,7 @@ def _image_bytes(response) -> tuple[bytes | None, str]:
     return None, " ".join(notes)[:240] or "image model returned no image"
 
 
-def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str) -> None:
+def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str, attempt: int = 1) -> None:
     from google.genai import types
 
     from vidgen.utils.retry import RateLimitExhausted, classify_error
@@ -125,53 +125,38 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
     provider = "imagen" if model.startswith("imagen-") else "gemini_image"
     budget.reserve(provider, operation)
 
-    def _once(attempt: int):
+    def _once():
         if model.startswith("imagen-"):
             return gemini.models.generate_images(
                 model=model, prompt=prompt,
                 config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9", output_mime_type="image/jpeg"),
             )
-        # 2K is requested first. Later attempts drop the size and disable thinking so the image is not crowded out.
-        image_config = {"aspect_ratio": "16:9"}
-        if attempt < 3 and settings.CINEMATIC_IMAGE_SIZE:
-            image_config["image_size"] = settings.CINEMATIC_IMAGE_SIZE
+        image_config = {"aspect_ratio": "16:9", "image_size": "1K"}
         config = dict(
             response_modalities=["TEXT", "IMAGE"],
-            max_output_tokens=8192,
+            max_output_tokens=4096,
             image_config=types.ImageConfig(**image_config),
         )
-        if attempt < 3:
-            config["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         return gemini.models.generate_content(model=model, contents=prompt, config=types.GenerateContentConfig(**config))
 
-    last = "no attempt"
-    for attempt in range(1, 5):
-        try:
-            response = _once(attempt)
-        except Exception as exc:
-            if classify_error(exc) == "deterministic" and "thinking" not in str(exc).lower():
-                raise
-            last = str(exc)[:200]
-            if attempt == 4:
-                raise RateLimitExhausted(provider, model, operation, attempt, last) from exc
-            print(f"[keyframe] {operation} waiting 35s ({last})", flush=True)
-            time.sleep(35)
-            continue
-        if model.startswith("imagen-"):
-            images = getattr(response, "generated_images", None) or []
-            data = images[0].image.image_bytes if images and images[0].image else None
-            note = "" if data else "imagen returned no image"
-        else:
-            data, note = _image_bytes(response)
-        if data:
-            dest.write_bytes(data)
-            return
-        last = note
-        if attempt == 4:
-            raise RateLimitExhausted(provider, model, operation, attempt, last)
-        print(f"[keyframe] {operation} waiting 35s ({last})", flush=True)
-        time.sleep(35)
-    raise RateLimitExhausted(provider, model, operation, 4, last)
+    try:
+        response = _once()
+    except Exception as exc:
+        if classify_error(exc) == "deterministic":
+            raise
+        raise RateLimitExhausted(provider, model, operation, attempt, str(exc)[:200]) from exc
+
+    if model.startswith("imagen-"):
+        images = getattr(response, "generated_images", None) or []
+        data = images[0].image.image_bytes if images and images[0].image else None
+        note = "" if data else "imagen returned no image"
+    else:
+        data, note = _image_bytes(response)
+        
+    if data:
+        dest.write_bytes(data)
+        return
+    raise RateLimitExhausted(provider, model, operation, attempt, note)
 
 
 def render_veo_take(veo, storage, budget, *, prompt: str, dest: Path, remote: str, shot_id: str,

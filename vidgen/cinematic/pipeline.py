@@ -228,27 +228,39 @@ def _ensure_treatment(state: dict) -> Treatment:
     return treatment
 
 
+_LAST_IMAGE_CALL_TIME = 0.0
+
 def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, operation: str, sleep_fn=time.sleep) -> None:
     """Retry a still through a Vertex 429. Existing files are left untouched by the caller."""
     from .providers import generate_keyframe
+    global _LAST_IMAGE_CALL_TIME
 
     print(f"[keyframe] {operation}", flush=True)
     last: RateLimitExhausted | None = None
-    for wait in (0, 30):
-        if wait:
-            print(f"[keyframe] {operation} rate limited, waiting {wait}s", flush=True)
+    
+    for attempt in range(1, 5):
+        now = time.time()
+        gap = max(35.0, float(settings.CINEMATIC_IMAGE_GAP_SECONDS))
+        if last is not None and "429" in str(last):
+            gap = max(60.0, gap)
+            
+        elapsed = now - _LAST_IMAGE_CALL_TIME
+        if _LAST_IMAGE_CALL_TIME > 0 and elapsed < gap:
+            wait = gap - elapsed
+            if last is not None:
+                print(f"[keyframe] {operation} waiting {wait:.1f}s ({last})", flush=True)
             sleep_fn(wait)
+            
+        _LAST_IMAGE_CALL_TIME = time.time()
         try:
-            generate_keyframe(gemini, budget, model, prompt, dest, operation)
+            generate_keyframe(gemini, budget, model, prompt, dest, operation, attempt)
+            return
         except BudgetExhausted as exc:
             raise CinematicError(f"hard stop during keyframes: {exc}") from exc
         except RateLimitExhausted as exc:
             last = exc
             continue
-        gap = float(settings.CINEMATIC_IMAGE_GAP_SECONDS)
-        if gap > 0:
-            sleep_fn(gap)
-        return
+
     raise CinematicError(f"{operation} stayed rate limited: {last}") from last
 
 
