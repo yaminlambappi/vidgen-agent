@@ -205,6 +205,8 @@ def repair_gemini_response(
     - Coerce types for simple mismatches (string to int, etc.)
     - Map invalid enum values to valid ones
     - Convert "none"/"null" strings to None
+    - Adjust boundary violations (asset_index=0 -> 1)
+    - Truncate overly long strings intelligently
     
     Does NOT:
     - Invent missing creative content
@@ -243,7 +245,12 @@ def repair_gemini_response(
     for location, error_list in error_map.items():
         # Navigate to the field
         current = data
-        for key in location[:-1]:
+        parent = None
+        parent_key = None
+        
+        for i, key in enumerate(location[:-1]):
+            parent = current
+            parent_key = key
             if isinstance(current, dict):
                 current = current.get(key)
             elif isinstance(current, list) and isinstance(key, int):
@@ -252,18 +259,29 @@ def repair_gemini_response(
                 current = None
                 break
         
-        if current is None or not isinstance(current, dict):
+        if current is None:
             continue
         
         field_name = location[-1]
-        value = current.get(field_name)
+        
+        # Handle list element access
+        if isinstance(current, list) and isinstance(field_name, int):
+            if field_name >= len(current):
+                continue
+            value = current[field_name]
+            is_list_item = True
+        elif isinstance(current, dict):
+            value = current.get(field_name)
+            is_list_item = False
+        else:
+            continue
         
         for error in error_list:
             error_type = error['type']
             
             # Handle missing fields (creative decision - counts toward limit)
             if error_type == 'missing':
-                if creative_repairs >= max_creative_repairs:
+                if creative_repairs >= max_creative_repairs or is_list_item:
                     continue
                 schema = expected_model.model_json_schema()
                 field_schema = schema.get('properties', {}).get(field_name, {})
@@ -273,61 +291,142 @@ def repair_gemini_response(
                     creative_repairs += 1
                     log.info(f"Repaired missing field '{field_name}' with default")
             
+            # Handle string too long (mechanical truncation - no limit)
+            elif error_type == 'string_too_long':
+                if isinstance(value, str):
+                    max_length = error.get('ctx', {}).get('max_length', 200)
+                    # Truncate at word boundary with ellipsis indicator
+                    if len(value) > max_length:
+                        truncated = value[:max_length-3].rsplit(' ', 1)[0] + '...'
+                        if is_list_item:
+                            current[field_name] = truncated
+                        else:
+                            current[field_name] = truncated
+                        repairs_made += 1
+                        log.info(f"Truncated '{field_name}' from {len(value)} to {len(truncated)} chars")
+            
             # Handle type parsing errors (mechanical - no limit)
             elif error_type in ('int_parsing', 'float_parsing'):
                 if isinstance(value, str):
-                    # Check for special "none" strings
-                    if value.lower() in ('none', 'null', 'n/a', ''):
-                        current[field_name] = None
+                    # Semantic mappings for common string representations
+                    semantic_int_mappings = {
+                        'center': 0, 'centre': 0, 'middle': 0,
+                        'left': 1, 'right': 2,
+                        'top': 3, 'bottom': 4,
+                        'none': 0, 'null': 0, 'default': 0,
+                    }
+                    
+                    lower_value = value.lower().strip()
+                    if lower_value in semantic_int_mappings and error_type == 'int_parsing':
+                        mapped_value = semantic_int_mappings[lower_value]
+                        if is_list_item:
+                            current[field_name] = mapped_value
+                        else:
+                            current[field_name] = mapped_value
+                        repairs_made += 1
+                        log.info(f"Mapped '{value}' -> {mapped_value} for '{field_name}'")
+                    elif lower_value in ('none', 'null', 'n/a', ''):
+                        if is_list_item:
+                            current[field_name] = None
+                        else:
+                            current[field_name] = None
                         repairs_made += 1
                         log.info(f"Converted '{value}' to None for '{field_name}'")
                     else:
                         # Attempt numeric coercion
                         try:
                             if error_type == 'int_parsing':
-                                current[field_name] = int(value)
+                                parsed = int(value)
                             else:
-                                current[field_name] = float(value)
+                                parsed = float(value)
+                            if is_list_item:
+                                current[field_name] = parsed
+                            else:
+                                current[field_name] = parsed
                             repairs_made += 1
                             log.info(f"Coerced '{field_name}' from string to number")
                         except (ValueError, TypeError):
                             log.warning(f"Cannot coerce '{field_name}' value: {value}")
             
+            # Handle greater_than_equal constraint violations (mechanical - no limit)
+            elif error_type == 'greater_than_equal':
+                min_value = error.get('ctx', {}).get('ge')
+                if min_value is not None and isinstance(value, (int, float)):
+                    # Adjust boundary violations (e.g., asset_index=0 should be 1)
+                    if value < min_value:
+                        adjusted = min_value
+                        if is_list_item:
+                            current[field_name] = adjusted
+                        else:
+                            current[field_name] = adjusted
+                        repairs_made += 1
+                        log.info(f"Adjusted '{field_name}' from {value} to {adjusted} (minimum: {min_value})")
+            
             # Handle literal/enum errors (mechanical mapping - no limit)
             elif error_type == 'literal_error':
                 if isinstance(value, str):
-                    # Common enum value mappings
+                    # Comprehensive enum value mappings
                     enum_mappings = {
+                        # Motion mappings
                         'pan_zoom': 'push_in',
                         'zoom_in': 'push_in',
                         'zoom_out': 'pull_back',
                         'slide_left': 'pan_left',
                         'slide_right': 'pan_right',
+                        'pan_up': 'pan_right',  # Approximate horizontal motion
+                        'pan_down': 'pan_left',  # Approximate horizontal motion
+                        'ken_burns_accent': 'static',
+                        'punch_in': 'push_in',
+                        'dolly_in': 'push_in',
+                        'dolly_out': 'pull_back',
+                        'track_left': 'pan_left',
+                        'track_right': 'pan_right',
                         'none': 'static',
                         'still': 'static',
+                        'stationary': 'static',
+                        # Edit technique mappings
                         'cut': 'trim',
                         'dissolve': 'trim',
                         'fade': 'trim',
+                        'static': 'trim',  # Edit technique, not motion
+                        'crop': 'fallback_crop',
+                        'match': 'match_cut',
                     }
                     
-                    lower_value = value.lower()
+                    lower_value = value.lower().strip()
                     if lower_value in enum_mappings:
-                        current[field_name] = enum_mappings[lower_value]
+                        mapped = enum_mappings[lower_value]
+                        if is_list_item:
+                            current[field_name] = mapped
+                        else:
+                            current[field_name] = mapped
                         repairs_made += 1
-                        log.info(f"Mapped enum '{value}' -> '{enum_mappings[lower_value]}' for '{field_name}'")
+                        log.info(f"Mapped enum '{value}' -> '{mapped}' for '{field_name}'")
                     else:
-                        # Try to extract valid values from error and use first as fallback
+                        # Try to extract valid values from error context
                         expected_values = error.get('ctx', {}).get('expected', '')
                         if expected_values and isinstance(expected_values, str):
-                            # This is a creative decision - counts toward limit
-                            if creative_repairs >= max_creative_repairs:
-                                continue
-                            valid_values = [v.strip().strip("'") for v in expected_values.split(' or ')]
-                            if valid_values and valid_values[0]:
-                                current[field_name] = valid_values[0]
+                            # Parse "X or Y or Z" format carefully
+                            # Split by ' or ' and clean quotes
+                            parts = expected_values.split(' or ')
+                            valid_values = []
+                            for part in parts:
+                                cleaned = part.strip().strip("'\"")
+                                if cleaned and not cleaned.startswith('...'):
+                                    valid_values.append(cleaned)
+                            
+                            if valid_values:
+                                # Use first valid value as fallback (creative decision)
+                                if creative_repairs >= max_creative_repairs:
+                                    continue
+                                fallback = valid_values[0]
+                                if is_list_item:
+                                    current[field_name] = fallback
+                                else:
+                                    current[field_name] = fallback
                                 repairs_made += 1
                                 creative_repairs += 1
-                                log.info(f"Used fallback enum '{valid_values[0]}' for '{field_name}' (was '{value}')")
+                                log.info(f"Used fallback enum '{fallback}' for '{field_name}' (was '{value}')")
     
     if repairs_made > 0:
         log.info(f"Made {repairs_made} repairs ({creative_repairs} creative)")
@@ -358,7 +457,7 @@ def parse_gemini_response(
         raw_json: Raw JSON string from Gemini
         expected_model: Pydantic model class
         allow_repair: Whether to attempt repair on validation failure
-        max_repair_attempts: Maximum repair attempts
+        max_repair_attempts: Maximum creative repair attempts (mechanical repairs unlimited)
         
     Returns:
         Validated Pydantic model instance
@@ -382,7 +481,7 @@ def parse_gemini_response(
             raw_json,
             expected_model,
             exc,
-            max_repairs=max_repair_attempts
+            max_creative_repairs=max_repair_attempts
         )
         
         if repaired_data is None:

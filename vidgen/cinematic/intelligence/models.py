@@ -671,7 +671,7 @@ class CommercialConceptSet(BaseModel):
     selected_index: int = Field(ge=0, description="0-based index of the selected concept")
     selection_rationale: str = Field(
         description="Why this concept was chosen over the alternatives",
-        max_length=600
+        max_length=800
     )
     
     @property
