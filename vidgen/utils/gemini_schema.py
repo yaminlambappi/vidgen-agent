@@ -194,7 +194,7 @@ def repair_gemini_response(
     raw_json: str,
     expected_model: Type[T],
     validation_error: ValidationError,
-    max_repairs: int = 2
+    max_creative_repairs: int = 2
 ) -> dict[str, Any] | None:
     """
     Attempt bounded repair of Gemini response based on validation errors.
@@ -203,6 +203,8 @@ def repair_gemini_response(
     - Normalize wrapper objects and array responses
     - Provide default values for missing optional fields
     - Coerce types for simple mismatches (string to int, etc.)
+    - Map invalid enum values to valid ones
+    - Convert "none"/"null" strings to None
     
     Does NOT:
     - Invent missing creative content
@@ -213,7 +215,7 @@ def repair_gemini_response(
         raw_json: Raw JSON string from Gemini
         expected_model: Pydantic model class
         validation_error: Original validation error
-        max_repairs: Maximum repair attempts
+        max_creative_repairs: Maximum repairs requiring creative decisions
         
     Returns:
         Repaired dict if successful, None if repair not possible
@@ -227,64 +229,108 @@ def repair_gemini_response(
     errors = validation_error.errors()
     log.info(f"Attempting repair for {len(errors)} validation errors")
     
-    repairs_made = 0
-    
+    # Group errors by location for efficient repair
+    error_map = {}
     for error in errors:
-        if repairs_made >= max_repairs:
-            log.warning(f"Max repairs ({max_repairs}) reached")
-            break
+        location = tuple(error['loc'])
+        if location not in error_map:
+            error_map[location] = []
+        error_map[location].append(error)
+    
+    repairs_made = 0
+    creative_repairs = 0  # Only count repairs that make creative decisions
+    
+    for location, error_list in error_map.items():
+        # Navigate to the field
+        current = data
+        for key in location[:-1]:
+            if isinstance(current, dict):
+                current = current.get(key)
+            elif isinstance(current, list) and isinstance(key, int):
+                current = current[key] if key < len(current) else None
+            else:
+                current = None
+                break
         
-        error_type = error['type']
-        location = error['loc']
+        if current is None or not isinstance(current, dict):
+            continue
         
-        # Handle missing fields (only for optional fields with defaults)
-        if error_type == 'missing':
-            field_name = location[0] if location else None
-            if field_name:
+        field_name = location[-1]
+        value = current.get(field_name)
+        
+        for error in error_list:
+            error_type = error['type']
+            
+            # Handle missing fields (creative decision - counts toward limit)
+            if error_type == 'missing':
+                if creative_repairs >= max_creative_repairs:
+                    continue
                 schema = expected_model.model_json_schema()
                 field_schema = schema.get('properties', {}).get(field_name, {})
-                
-                # Only provide defaults for fields with explicit defaults in schema
                 if 'default' in field_schema:
-                    data[field_name] = field_schema['default']
+                    current[field_name] = field_schema['default']
                     repairs_made += 1
-                    log.info(f"Repaired missing field '{field_name}' with default: {field_schema['default']}")
-                else:
-                    # Required field missing - cannot repair without inventing content
-                    log.error(f"Cannot repair missing required field '{field_name}'")
-        
-        # Handle type mismatches (simple coercion only)
-        elif error_type in ('int_parsing', 'float_parsing', 'bool_parsing'):
-            # Navigate to the field
-            current = data
-            for key in location[:-1]:
-                if isinstance(current, dict):
-                    current = current.get(key)
-                elif isinstance(current, list) and isinstance(key, int):
-                    current = current[key] if key < len(current) else None
-                else:
-                    current = None
-                    break
+                    creative_repairs += 1
+                    log.info(f"Repaired missing field '{field_name}' with default")
             
-            if current is not None and isinstance(current, dict):
-                field_name = location[-1]
-                value = current.get(field_name)
-                
-                # Attempt coercion
-                try:
-                    if error_type == 'int_parsing' and isinstance(value, str):
-                        current[field_name] = int(value)
+            # Handle type parsing errors (mechanical - no limit)
+            elif error_type in ('int_parsing', 'float_parsing'):
+                if isinstance(value, str):
+                    # Check for special "none" strings
+                    if value.lower() in ('none', 'null', 'n/a', ''):
+                        current[field_name] = None
                         repairs_made += 1
-                        log.info(f"Coerced '{field_name}' from string to int")
-                    elif error_type == 'float_parsing' and isinstance(value, str):
-                        current[field_name] = float(value)
+                        log.info(f"Converted '{value}' to None for '{field_name}'")
+                    else:
+                        # Attempt numeric coercion
+                        try:
+                            if error_type == 'int_parsing':
+                                current[field_name] = int(value)
+                            else:
+                                current[field_name] = float(value)
+                            repairs_made += 1
+                            log.info(f"Coerced '{field_name}' from string to number")
+                        except (ValueError, TypeError):
+                            log.warning(f"Cannot coerce '{field_name}' value: {value}")
+            
+            # Handle literal/enum errors (mechanical mapping - no limit)
+            elif error_type == 'literal_error':
+                if isinstance(value, str):
+                    # Common enum value mappings
+                    enum_mappings = {
+                        'pan_zoom': 'push_in',
+                        'zoom_in': 'push_in',
+                        'zoom_out': 'pull_back',
+                        'slide_left': 'pan_left',
+                        'slide_right': 'pan_right',
+                        'none': 'static',
+                        'still': 'static',
+                        'cut': 'trim',
+                        'dissolve': 'trim',
+                        'fade': 'trim',
+                    }
+                    
+                    lower_value = value.lower()
+                    if lower_value in enum_mappings:
+                        current[field_name] = enum_mappings[lower_value]
                         repairs_made += 1
-                        log.info(f"Coerced '{field_name}' from string to float")
-                except (ValueError, TypeError):
-                    log.warning(f"Cannot coerce '{field_name}' value: {value}")
+                        log.info(f"Mapped enum '{value}' -> '{enum_mappings[lower_value]}' for '{field_name}'")
+                    else:
+                        # Try to extract valid values from error and use first as fallback
+                        expected_values = error.get('ctx', {}).get('expected', '')
+                        if expected_values and isinstance(expected_values, str):
+                            # This is a creative decision - counts toward limit
+                            if creative_repairs >= max_creative_repairs:
+                                continue
+                            valid_values = [v.strip().strip("'") for v in expected_values.split(' or ')]
+                            if valid_values and valid_values[0]:
+                                current[field_name] = valid_values[0]
+                                repairs_made += 1
+                                creative_repairs += 1
+                                log.info(f"Used fallback enum '{valid_values[0]}' for '{field_name}' (was '{value}')")
     
     if repairs_made > 0:
-        log.info(f"Made {repairs_made} repairs")
+        log.info(f"Made {repairs_made} repairs ({creative_repairs} creative)")
         return data
     else:
         log.warning("No repairs possible")
