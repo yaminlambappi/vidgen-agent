@@ -137,6 +137,7 @@ def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
         "image_model_note": "When paid calls are on and CINEMATIC_IMAGE_MODEL is empty, the project model list is checked for a pro image model.",
         "music": {"source": "not_started"},
         "upscale": {"applied": False, "reason": "not_started"},
+        "production_bible": None,
         "notes": [],
     }
 
@@ -148,10 +149,41 @@ def _fill_concepts(state: dict, request: CinematicRequest, real: bool, budget: B
         gemini = client(settings.PROMO_GEMINI_LOCATION)
         state["concepts"] = [item.model_dump() for item in _plan_concepts(request, True, budget, gemini, state["research"])]
         state["concepts_source"] = "gemini"
+        # Build production bible from research and concepts
+        _build_production_bible(state, request, budget=budget, gemini=gemini)
         return
     state["concepts"] = [item.model_dump() for item in offline_concepts(request)]
     state["concepts_source"] = "offline"
     state["research"] = {"research_status": "skipped", "reason": "simulation does not call search", "url": request.url}
+    # Build production bible offline
+    _build_production_bible(state, request, budget=None, gemini=None)
+
+
+def _build_production_bible(state: dict, request: CinematicRequest,
+                              budget=None, gemini=None) -> None:
+    """Build and store a production bible in the job state."""
+    try:
+        from .intelligence.pipeline_bridge import build_production_bible
+        research_data = state.get("research") or {}
+        # Pick the first (highest-ranked) concept for the bible
+        concept_data = None
+        if state.get("selected_concept"):
+            concepts_list = state.get("concepts") or []
+            for c in concepts_list:
+                if c.get("index") == state["selected_concept"]:
+                    concept_data = c
+                    break
+        bible_data = build_production_bible(
+            {**state["request"], "project_id": state.get("request", {}).get("company", "")},
+            concept_data=concept_data,
+            client=gemini,
+            budget=budget,
+            research_data=research_data,
+        )
+        state["production_bible"] = bible_data
+    except Exception as exc:
+        state["notes"].append(f"production bible unavailable: {type(exc).__name__}")
+        state.setdefault("production_bible", None)
 
 
 def _plan_concepts(request, real: bool, budget, gemini, research: dict) -> list[Concept]:
@@ -209,6 +241,19 @@ def _select_concept(out: Path, state: dict, concept: int) -> None:
         state["keyframe_picks"] = None
         state["takes"] = None
         state["take_picks"] = None
+        # Rebuild production bible with selected concept
+        try:
+            from .intelligence.pipeline_bridge import build_production_bible
+            concepts_list = state.get("concepts") or []
+            concept_data = next((c for c in concepts_list if c.get("index") == concept), None)
+            research_data = state.get("research") or {}
+            state["production_bible"] = build_production_bible(
+                {**state["request"], "project_id": state.get("request", {}).get("company", "")},
+                concept_data=concept_data,
+                research_data=research_data,
+            )
+        except Exception as exc:
+            state["notes"].append(f"production bible rebuild failed: {type(exc).__name__}")
         for folder in ("keyframes", "takes", "finish"):
             shutil.rmtree(out / folder, ignore_errors=True)
 
@@ -223,7 +268,24 @@ def _selected(state: dict) -> Concept:
 def _ensure_treatment(state: dict) -> Treatment:
     if state.get("treatment"):
         return Treatment.model_validate(state["treatment"])
-    treatment = build_treatment(CinematicRequest.model_validate(state["request"]), _selected(state))
+    request = CinematicRequest.model_validate(state["request"])
+    concept = _selected(state)
+    # Try intelligence-layer TreatmentWriter when production bible is available
+    bible_data = state.get("production_bible")
+    if bible_data and bible_data.get("brand_profile"):
+        try:
+            from .intelligence.pipeline_bridge import build_intelligent_treatment
+            treatment = build_intelligent_treatment(state, request, concept)
+            if treatment is not None:
+                state["treatment"] = treatment.model_dump()
+                state.setdefault("notes", []).append("TreatmentWriter: used intelligence layer treatment")
+                return treatment
+        except Exception as exc:
+            state.setdefault("notes", []).append(
+                f"TreatmentWriter fallback: {type(exc).__name__}: {str(exc)[:200]}"
+            )
+    # Legacy fallback
+    treatment = build_treatment(request, concept)
     state["treatment"] = treatment.model_dump()
     return treatment
 
@@ -279,6 +341,15 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
         except Exception as exc:
             state["image_model_note"] = f"model list failed ({type(exc).__name__}); using {model}"
         state["image_model"] = model
+
+    # Build subject lock prefix from production bible for prompt enrichment
+    bible_data = state.get("production_bible") or {}
+    try:
+        from .intelligence.pipeline_bridge import build_reference_prompt_prefix
+        subject_prefix = build_reference_prompt_prefix(bible_data, 0)
+    except Exception:
+        subject_prefix = ""
+
     (out / "keyframes").mkdir(parents=True, exist_ok=True)
     rows = []
     for shot in treatment.shots:
@@ -288,20 +359,173 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
             dest = out / relative
             if not dest.is_file() or dest.stat().st_size == 0:
                 if real:
+                    # Enrich the prompt with subject locks from the production bible
+                    base_prompt = image_prompt(treatment, shot, candidate)
+                    enriched_prompt = (subject_prefix + base_prompt) if subject_prefix else base_prompt
                     _paid_keyframe(
-                        gemini, budget, model, image_prompt(treatment, shot, candidate), dest,
+                        gemini, budget, model, enriched_prompt, dest,
                         f"keyframe/{shot.index}/{candidate}",
                     )
                 else:
                     media.paint_still(dest, shot.index, candidate, (shot.focal_x, shot.focal_y))
-            measured.append({"index": candidate, "src": relative, **media.measure_still(dest)})
+
+            # Add technical measurements
+            candidate_data = {"index": candidate, "src": relative, **media.measure_still(dest)}
+
+            # Add intelligence-layer evaluation when in production mode and budget allows
+            if real and gemini is not None:
+                try:
+                    from .intelligence.pipeline_bridge import evaluate_keyframe
+                    eval_result = evaluate_keyframe(
+                        dest, shot.index, shot.action[:100], bible_data,
+                        attempt=candidate, client=gemini, budget=budget,
+                    )
+                    candidate_data["ai_evaluation"] = {
+                        "overall_score": eval_result.get("overall_score", 0),
+                        "approval_decision": eval_result.get("approval_decision", False),
+                        "critical_defects": eval_result.get("critical_defects", []),
+                        "evaluator": eval_result.get("evaluator", ""),
+                    }
+                except Exception as exc:
+                    state.setdefault("notes", []).append(
+                        f"keyframe {shot.index}/{candidate} evaluation skipped: {type(exc).__name__}"
+                    )
+
+            measured.append(candidate_data)
         media.rank_stills(measured)
+
+        # GAP 4: Keyframe correction loop — if all candidates failed evaluation in production mode,
+        # call CorrectionEngine and regenerate at least once more within budget.
+        if real and gemini is not None and all(
+            m.get("ai_evaluation", {}).get("approval_decision") is False
+            for m in measured if "ai_evaluation" in m
+        ) and any("ai_evaluation" in m for m in measured):
+            worst_candidate = next(
+                (m for m in sorted(measured, key=lambda x: x.get("ai_evaluation", {}).get("overall_score", 100))
+                 if m.get("ai_evaluation", {}).get("critical_defects")),
+                None,
+            )
+            if worst_candidate:
+                try:
+                    from .intelligence.pipeline_bridge import evaluate_keyframe
+                    from .intelligence.roles import CorrectionEngine
+                    from .intelligence.models import EvaluationResult, CriterionScore, ShotSpec, ProductionBible
+
+                    # Build a minimal ShotSpec for the correction engine
+                    correction_shot = ShotSpec(
+                        shot_id=f"shot-{shot.index:02d}",
+                        index=shot.index,
+                        start_sec=shot.start,
+                        duration_sec=shot.duration,
+                        narrative_purpose=f"Shot {shot.index}: {shot.action[:100]}",
+                        emotional_intention="engage",
+                        beat="middle",
+                        subject=shot.action[:80],
+                        subject_action=shot.action[:80],
+                        environment="environment from story",
+                        composition="rule of thirds",
+                        shot_size="medium",
+                        camera_angle="eye_level",
+                        lens_characteristics="35mm equivalent",
+                        camera_movement="motivated move",
+                        lighting_design="motivated practical source",
+                        color_palette="aligned with brand",
+                        start_frame_description=f"Shot {shot.index} opens.",
+                        end_frame_description=f"Shot {shot.index} settles.",
+                    )
+                    # Build evaluation from worst candidate data
+                    eval_data = worst_candidate.get("ai_evaluation", {})
+                    evaluation = EvaluationResult(
+                        asset_id=f"keyframe-shot-{shot.index:02d}-a{worst_candidate['index']}",
+                        asset_type="keyframe",
+                        evaluator=eval_data.get("evaluator", "image_critic"),
+                        criteria=[CriterionScore(
+                            criterion="visual_artifacts", score=3,
+                            evidence="All candidates failed evaluation",
+                        )],
+                        overall_score=float(eval_data.get("overall_score", 30.0)),
+                        critical_defects=list(eval_data.get("critical_defects", ["defect"])),
+                        approval_decision=False,
+                    )
+                    # Try to load bible for correction
+                    try:
+                        correction_bible = ProductionBible.model_validate(bible_data)
+                    except Exception:
+                        correction_bible = None
+
+                    if correction_bible is not None:
+                        engine = CorrectionEngine()
+                        directive = engine(evaluation, correction_shot, correction_bible, attempt=CANDIDATES_PER_SHOT + 1)
+                        if not directive.escalate_to_human and directive.revised_prompt:
+                            # Regenerate one more candidate with the corrected prompt
+                            correction_index = CANDIDATES_PER_SHOT + 1
+                            correction_relative = f"keyframes/shot-{shot.index:02d}-c{correction_index}.jpg"
+                            correction_dest = out / correction_relative
+                            try:
+                                _paid_keyframe(
+                                    gemini, budget, model, directive.revised_prompt,
+                                    correction_dest, f"keyframe/{shot.index}/correction",
+                                )
+                                corr_data = {"index": correction_index, "src": correction_relative,
+                                             **media.measure_still(correction_dest)}
+                                try:
+                                    corr_eval = evaluate_keyframe(
+                                        correction_dest, shot.index, shot.action[:100], bible_data,
+                                        attempt=correction_index, client=gemini, budget=budget,
+                                    )
+                                    corr_data["ai_evaluation"] = {
+                                        "overall_score": corr_eval.get("overall_score", 0),
+                                        "approval_decision": corr_eval.get("approval_decision", False),
+                                        "critical_defects": corr_eval.get("critical_defects", []),
+                                        "evaluator": corr_eval.get("evaluator", ""),
+                                    }
+                                except Exception:
+                                    pass
+                                measured.append(corr_data)
+                                media.rank_stills(measured)
+                                state.setdefault("notes", []).append(
+                                    f"keyframe shot {shot.index}: correction attempt regenerated candidate {correction_index}"
+                                )
+                            except Exception as exc:
+                                state.setdefault("notes", []).append(
+                                    f"keyframe correction for shot {shot.index} failed: {type(exc).__name__}"
+                                )
+                except Exception as exc:
+                    state.setdefault("notes", []).append(
+                        f"keyframe correction engine for shot {shot.index} failed: {type(exc).__name__}"
+                    )
+
         rows.append({
             "index": shot.index, "role": shot.role, "hero": shot.hero,
-            "rank_method": "measured luminance contrast; a rank, not a selection",
+            "rank_method": (
+                "ai_evaluation + luminance contrast" if any("ai_evaluation" in m for m in measured)
+                else "measured luminance contrast; a rank, not a selection"
+            ),
             "candidates": measured,
         })
     state["keyframes"] = rows
+
+
+def _write_take_provenance(take_path: Path, source: str) -> None:
+    """Persist an asset-origin sidecar so resumes never misclassify assets."""
+    marker = take_path.with_suffix(take_path.suffix + ".provenance.json")
+    try:
+        marker.write_text(
+            json.dumps({"source": source, "file": take_path.name}), encoding="utf-8"
+        )
+    except OSError:
+        pass  # provenance is best-effort persistence; the pipeline state also records source
+
+
+def _read_take_provenance(take_path: Path) -> str | None:
+    """Read the provenance marker for an existing take file, if any."""
+    marker = take_path.with_suffix(take_path.suffix + ".provenance.json")
+    if not marker.is_file():
+        return None
+    try:
+        return json.loads(marker.read_text(encoding="utf-8")).get("source")
+    except (OSError, ValueError):
+        return None
 
 
 def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
@@ -335,6 +559,18 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
             source = "simulation"
             remote_uri = None
             seed = seed_for(int(state["request"]["seed"]), shot.index, take_index)
+            # Production resume safety: an existing take file is only trusted
+            # when its provenance marker says "veo". Anything else (simulated
+            # output from an earlier simulation run, or no marker at all) is
+            # removed so the branch below regenerates it as a paid Veo take.
+            if real and dest.is_file() and dest.stat().st_size > 0:
+                marker = _read_take_provenance(dest)
+                if marker != "veo":
+                    state["notes"].append(
+                        f"shot {shot.index} take {take_index}: existing file provenance "
+                        f"'{marker or 'unknown'}' — removed and regenerating as Veo"
+                    )
+                    dest.unlink(missing_ok=True)
             if not dest.is_file() or dest.stat().st_size == 0:
                 if real:
                     extend = previous_uri if mode == "extend" else None
@@ -364,19 +600,24 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
                             raise RateLimitExhausted("veo", settings.PROMO_VEO_MODEL, f"cine-{shot.index}-{take_index}", 4, "429")
                         source = "veo"
                         mode = used_mode
+                        _write_take_provenance(dest, "veo")
                     except BudgetExhausted as exc:
-                        media.simulate_take(dest, seed)
-                        source = "fallback"
-                        mode = "fallback"
+                        # Budget exhausted in production: record and skip. Never simulate.
                         state["notes"].append(f"shot {shot.index} take {take_index} stopped at the cap: {exc}")
+                        continue  # no simulated footage in production
                     except Exception as exc:
-                        media.simulate_take(dest, seed)
-                        source = "fallback"
-                        mode = "fallback"
-                        state["notes"].append(f"shot {shot.index} take {take_index} fallback after {type(exc).__name__}")
+                        # Production failure: do not simulate. Record and skip.
+                        state["notes"].append(
+                            f"shot {shot.index} take {take_index} failed: "
+                            f"{type(exc).__name__}: {str(exc)[:200]}"
+                        )
+                        continue  # no simulated footage in production
                 else:
                     media.simulate_take(dest, seed)
+                    _write_take_provenance(dest, "simulated")
             elif real:
+                # The pre-check above already removed any file without a "veo"
+                # provenance marker, so an existing file here is a real take.
                 source = "veo"
             window = media.best_window(dest, shot.duration)
             takes.append({
@@ -385,7 +626,73 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
                 "window_start": window["start"], "window_end": window["end"],
                 "source_duration": window["source_duration"], "used_full_clip": False,
             })
-        ranked = sorted(takes, key=lambda item: (-item["motion_score"], item["index"]))
+
+        # Task 4: Run video evaluation with VideoCritic in production mode
+        bible_data = state.get("production_bible") or {}
+        gemini_for_eval = None
+        if real:
+            try:
+                from .providers import client as _make_client
+                gemini_for_eval = _make_client(settings.PROMO_GEMINI_LOCATION)
+            except Exception:
+                pass
+        if real and gemini_for_eval is not None:
+            for take_item in takes:
+                take_path = out / take_item["src"]
+                if take_path.is_file():
+                    try:
+                        frame_paths, frame_times = _extract_take_frames(take_path, out, take_item["index"], shot.index)
+                        eval_result = _evaluate_take_with_critic(
+                            take_path, frame_paths, frame_times, shot.index,
+                            shot.action[:100], bible_data, gemini_for_eval, budget,
+                        )
+                        take_item["ai_evaluation"] = eval_result
+                    except Exception as exc:
+                        state.setdefault("notes", []).append(
+                            f"take {shot.index}/{take_item['index']} evaluation skipped: {type(exc).__name__}"
+                        )
+
+        # ── Take-level correction loop (production only) ─────────────────────
+        # When every evaluated take for this shot has critical defects, run the
+        # CorrectionEngine on the best one and regenerate a single corrected
+        # take with a revised prompt. The loop is bounded: one correction
+        # attempt per shot, and only while the budget allows it. A take that
+        # still fails after the correction is left unapproved — the ranking
+        # below will sink it, and the human gate decides.
+        if real and takes and gemini_for_eval is not None:
+            try:
+                _correct_failed_takes(
+                    out, state, treatment, shot, takes, veo, storage, budget,
+                    gemini_for_eval, first, last_path, position, previous_uri,
+                )
+            except Exception as exc:
+                state.setdefault("notes", []).append(
+                    f"take correction for shot {shot.index} failed: {type(exc).__name__}: {str(exc)[:200]}"
+                )
+
+        # Rank takes: AI evaluation first when available, motion score as fallback.
+        # Takes with critical defects from evaluation are never ranked top.
+        def _take_rank_key(item: dict) -> tuple:
+            ev = item.get("ai_evaluation") or {}
+            if ev.get("critical_defects"):
+                # critical defects sink the take to the bottom (highest tier)
+                return (2, -float(ev.get("overall_score", 0)), -item["motion_score"], -item["index"])
+            if ev.get("overall_score") is not None and ev.get("overall_score", 0) > 0:
+                # AI evaluation drives ranking (tier 0, best); motion score breaks ties
+                return (0, -float(ev["overall_score"]), -item["motion_score"], -item["index"])
+            # No evaluation: motion score only (simulation or unavailable critic)
+            return (1, -item["motion_score"], -item["index"])
+
+        if not takes:
+            # Every take failed in production mode. Record and re-raise a clear
+            # error — never fabricate a take or silently fall back to simulation.
+            state.setdefault("notes", []).append(
+                f"shot {shot.index}: no takes succeeded; production cannot continue without footage"
+            )
+            rows.append({"index": shot.index, "hero": shot.hero, "takes": []})
+            continue
+
+        ranked = sorted(takes, key=_take_rank_key)
         top = ranked[0]["index"]
         for item in takes:
             item["rank"] = next(rank for rank, row in enumerate(ranked, 1) if row["index"] == item["index"])
@@ -397,6 +704,221 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
         if best.get("remote_uri"):
             previous_uri = best["remote_uri"]
     state["takes"] = rows
+
+    # In production, any shot with zero takes is a hard failure.
+    if real:
+        empty = [row["index"] for row in rows if not row["takes"]]
+        if empty:
+            raise CinematicError(
+                f"shots {empty} have no successful Veo takes; production cannot proceed. "
+                "Check the notes in job_state.json for per-take failure reasons."
+            )
+
+
+def _correct_failed_takes(
+    out: Path, state: dict, treatment: "Treatment", shot, takes: list[dict],
+    veo, storage, budget: Budget, gemini, first: Path, last_path: Path | None,
+    position: int, previous_uri: str | None,
+) -> None:
+    """
+    Regenerate one corrected take when all evaluated takes have critical defects.
+
+    Bounded: a single correction attempt per shot. Uses the CorrectionEngine
+    to build the revised prompt, renders one new Veo take, evaluates it, and
+    appends it to the takes list. Never fabricates a take; on failure the shot
+    keeps only its existing (rejected) takes for the human gate.
+    """
+    evaluated = [t for t in takes if (t.get("ai_evaluation") or {}).get("overall_score")]
+    if not evaluated:
+        return  # nothing was evaluated (critic unavailable) — nothing to correct
+    best = max(evaluated, key=lambda t: (t.get("ai_evaluation") or {}).get("overall_score", 0))
+    best_eval = best.get("ai_evaluation") or {}
+    if not best_eval.get("critical_defects"):
+        return  # the best take is acceptable — no correction needed
+
+    from .intelligence.models import (
+        CorrectionDirective,
+        CriterionScore,
+        EvaluationResult,
+        ProductionBible,
+        ShotSpec,
+    )
+    from .intelligence.roles import CorrectionEngine
+
+    bible_data = state.get("production_bible") or {}
+    try:
+        bible = ProductionBible.model_validate(bible_data)
+    except Exception:
+        bible = None
+
+    # Build a ShotSpec for the correction engine
+    correction_shot = ShotSpec(
+        shot_id=f"shot-{shot.index:02d}", index=shot.index,
+        start_sec=shot.start, duration_sec=shot.duration,
+        narrative_purpose=f"Correction for shot {shot.index}: {shot.action[:120]}",
+        emotional_intention="corrected intent", beat=shot.section,
+        subject=shot.action[:80], subject_action=shot.action[:80],
+        environment="from the treatment", composition="rule of thirds",
+        shot_size="medium", camera_angle="eye_level",
+        lens_characteristics="35mm equivalent", camera_movement="motivated move",
+        lighting_design="motivated practical source", color_palette="brand aligned",
+        start_frame_description="opens", end_frame_description="settles",
+        negative_constraints=["text", "watermarks", "identifiable faces"],
+    )
+
+    evaluation = EvaluationResult(
+        asset_id=f"take-{shot.shot_id if hasattr(shot, 'shot_id') else f'shot-{shot.index:02d}'}",
+        asset_type="take",
+        evaluator="take_correction",
+        criteria=[CriterionScore(
+            criterion="visual_artifacts",
+            score=max(0, min(10, int(best_eval.get("overall_score", 0) / 10))),
+            evidence=str(best_eval.get("evaluator", ""))[:200],
+            critical_defect=True,
+        )],
+        overall_score=float(best_eval.get("overall_score", 0)),
+        critical_defects=list(best_eval.get("critical_defects", []))[:5],
+        approval_decision=False,
+    )
+
+    engine = CorrectionEngine()
+    directive = engine(evaluation, correction_shot, bible, attempt=1, max_attempts=2,
+                       client=gemini, budget=budget) if bible is not None else CorrectionDirective(
+        asset_id=evaluation.asset_id,
+        defect_description="; ".join(evaluation.critical_defects),
+        defect_origin="prompt",
+        preserve_constraints=correction_shot.negative_constraints,
+        revised_prompt=(
+            f"{shot.action} Fix only these defects: "
+            f"{'; '.join(evaluation.critical_defects)}. "
+            "Keep every other creative element unchanged."
+        ),
+        attempt_number=1,
+    )
+
+    state.setdefault("notes", []).append(
+        f"shot {shot.index}: take correction triggered — defects: "
+        f"{', '.join(evaluation.critical_defects[:3])}"
+    )
+    if directive.escalate_to_human:
+        state.setdefault("notes", []).append(
+            f"shot {shot.index}: {directive.escalation_reason}"
+        )
+        return
+
+    revised_prompt = directive.revised_prompt or motion_prompt(treatment, shot, 1, "image_to_video")
+    # Append correction guidance to the base motion prompt
+    revised_prompt = (
+        f"{revised_prompt} Corrected take: fix only — "
+        f"{directive.defect_description[:200]}. "
+        "Preserve subject identity, lighting, and camera language."
+    )
+
+    correction_index = (max(t["index"] for t in takes) if takes else 0) + 1
+    relative = f"takes/shot-{shot.index:02d}-t{correction_index}.mp4"
+    dest = out / relative
+    seed = seed_for(int(state["request"]["seed"]), shot.index, correction_index)
+    try:
+        from .providers import render_veo_take
+        remote = f"gs://{settings.GCS_BUCKET}/cinematic/{out.name}/{shot.index}-{correction_index}-fix/"
+        remote_uri = render_veo_take(
+            veo, storage, budget,
+            prompt=revised_prompt, dest=dest, remote=remote,
+            shot_id=f"cine-{shot.index}-{correction_index}-fix",
+            seed=seed, first=str(first),
+            last=str(last_path) if last_path and last_path.is_file() else None,
+            extend=None,
+        )
+        _write_take_provenance(dest, "veo")
+        window = media.best_window(dest, shot.duration)
+        new_take = {
+            "index": correction_index, "src": relative, "seed": seed,
+            "mode": "corrected", "source": "veo", "remote_uri": remote_uri,
+            "motion_score": window["score"],
+            "window_start": window["start"], "window_end": window["end"],
+            "source_duration": window["source_duration"], "used_full_clip": False,
+        }
+        # Evaluate the corrected take with the same critic
+        frame_paths, frame_times = _extract_take_frames(dest, out, correction_index, shot.index)
+        eval_result = _evaluate_take_with_critic(
+            dest, frame_paths, frame_times, shot.index, shot.action[:100],
+            bible_data, gemini, budget,
+        )
+        new_take["ai_evaluation"] = eval_result
+        takes.append(new_take)
+        state.setdefault("notes", []).append(
+            f"shot {shot.index}: corrected take {correction_index} generated "
+            f"(score {eval_result.get('overall_score', 0)})"
+        )
+    except BudgetExhausted:
+        state.setdefault("notes", []).append(
+            f"shot {shot.index}: correction skipped — budget cap reached"
+        )
+    except Exception as exc:
+        state.setdefault("notes", []).append(
+            f"shot {shot.index}: correction take failed: {type(exc).__name__}: {str(exc)[:200]}"
+        )
+
+
+def _extract_take_frames(video_path: Path, out: Path, take_index: int, shot_index: int) -> tuple[list[Path], list[float]]:
+    """Extract 5 frames from a video take at evenly spaced timestamps using FFmpeg."""
+    from vidgen.utils.media import base, probe, run
+
+    try:
+        info = probe(str(video_path))
+        duration = float(info.get("video_duration") or info.get("duration") or 8.0)
+    except Exception:
+        duration = 8.0
+
+    fractions = (0.08, 0.25, 0.50, 0.75, 0.92)
+    frame_dir = out / "takes" / "frames"
+    frame_dir.mkdir(parents=True, exist_ok=True)
+    frame_paths: list[Path] = []
+    frame_times: list[float] = []
+    for label, frac in enumerate(fractions):
+        t = duration * frac
+        dest = frame_dir / f"shot-{shot_index:02d}-t{take_index}-f{label}.jpg"
+        try:
+            run(base("-ss", f"{t:.3f}", "-i", str(video_path), "-frames:v", "1",
+                     "-vf", "scale=640:-2", "-threads", "1", str(dest)))
+            if dest.is_file() and dest.stat().st_size > 0:
+                frame_paths.append(dest)
+                frame_times.append(round(t, 3))
+        except Exception:
+            pass  # skip frames that can't be extracted
+    return frame_paths, frame_times
+
+
+def _evaluate_take_with_critic(
+    video_path: Path,
+    frame_paths: list[Path],
+    frame_times: list[float],
+    shot_index: int,
+    shot_action: str,
+    bible_data: dict,
+    client,
+    budget: Budget,
+) -> dict:
+    """Evaluate a Veo take with the VideoCritic from the intelligence layer."""
+    try:
+        from .intelligence.pipeline_bridge import evaluate_take
+        result = evaluate_take(
+            video_path, frame_paths, frame_times, shot_index, shot_action, bible_data,
+            client=client, budget=budget,
+        )
+        return {
+            "overall_score": result.get("overall_score", 0),
+            "approval_decision": result.get("approval_decision", False),
+            "critical_defects": result.get("critical_defects", []),
+            "evaluator": result.get("evaluator", ""),
+        }
+    except Exception as exc:
+        return {
+            "overall_score": 0,
+            "approval_decision": False,
+            "critical_defects": [],
+            "evaluator": f"evaluation_failed:{type(exc).__name__}",
+        }
 
 
 def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:

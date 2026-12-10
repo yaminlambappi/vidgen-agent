@@ -70,7 +70,8 @@ class Cloud:
             thumb.save(buffer, "JPEG", quality=85)
         return types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/jpeg")
 
-    def plan(self, brief: Brief, images: tuple[Path, ...], posters: tuple[Path, ...]) -> Storyboard:
+    def plan(self, brief: Brief, images: tuple[Path, ...], posters: tuple[Path, ...],
+             brand_context: dict | None = None) -> Storyboard:
         facts = brief.model_dump(exclude={"logo", "images", "clips"})
         min_cuts = 12 if brief.duration == 30 else 6
         voice_rule = (
@@ -81,6 +82,23 @@ class Cloud:
             "Voiceover is OFF (music + kinetic text mode). Leave voiceover empty on all shots, "
             "and set text_layer='headline' with punchy 1-6 word headlines (or 'none' on the end_card)."
         )
+        # Brand intelligence from the intelligence layer's BrandAnalyst, when
+        # available. This makes the storyboard brief-aware instead of generic.
+        brand_block = ""
+        if brand_context:
+            audience = brand_context.get("audience") or {}
+            personality = brand_context.get("personality") or {}
+            pains = "; ".join(audience.get("primary_pain_points", [])[:3])
+            desires = "; ".join(audience.get("primary_desires", [])[:3])
+            triggers = "; ".join(audience.get("emotional_triggers", [])[:3])
+            adjectives = ", ".join(personality.get("adjectives", [])[:4])
+            if pains or desires or triggers:
+                brand_block = (
+                    " Brand intelligence (from the client brief): the audience's pain points are "
+                    f"{pains}. Their desires are {desires}. Emotional triggers to use: {triggers}. "
+                    f"Brand personality: {adjectives}. "
+                    "Write voiceover and headlines that speak to these pains and desires specifically. "
+                )
         instruction = (
             f"Create a fast-paced paid-editor {brief.duration}s ad storyboard with at least {min_cuts + 1} shots "
             f"(>= {min_cuts} cuts). Beats progress in order: hook, problem, solution, proof, cta. "
@@ -91,6 +109,7 @@ class Cloud:
             "Use edit_technique across shots: trim, speed_ramp, punch_in, match_cut. "
             "Assign cut SFX (sfx: whoosh, hit, riser, none) on key transitions and the drop. "
             f"{voice_rule} "
+            f"{brand_block} "
             "Never start the hook with the brand name. Never invent testimonials, metrics, or discounts. "
             "Brief data: " + json.dumps(facts, ensure_ascii=False)
         )

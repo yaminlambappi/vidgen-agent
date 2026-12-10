@@ -286,7 +286,7 @@ class ProductionBible(BaseModel):
     subjects: list[SubjectIdentity] = Field(default_factory=list, max_length=20)
     brand_restrictions: list[ShortText] = Field(default_factory=list, max_length=10)
     editing_rules: list[ShortText] = Field(default_factory=list, max_length=10)
-    audio_direction: ShortText = ""
+    audio_direction: ShortText = "Follow the treatment's sound design plan."
     assets: list[AssetRecord] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
 

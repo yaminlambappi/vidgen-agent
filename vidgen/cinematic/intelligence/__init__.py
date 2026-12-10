@@ -35,6 +35,7 @@ from .models import (
     ShotSpec,
     SoundDesignPlan,
     TreatmentPlan,
+    VisualIdentity,
 )
 from .roles import (
     ArtDirector,
@@ -67,6 +68,7 @@ __all__ = [
     "ShotSpec",
     "SoundDesignPlan",
     "TreatmentPlan",
+    "VisualIdentity",
     # Roles
     "ArtDirector",
     "BrandAnalyst",

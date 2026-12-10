@@ -74,7 +74,8 @@ def _cache_key(brief: Brief, assets: Assets) -> str:
     ], sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
-def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root: Path, bpm: float):
+def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root: Path, bpm: float,
+          brand_context: dict | None = None):
     dest = root / "storyboard-cache.json"
     if cache.fetch("storyboard.json", dest):
         try:
@@ -83,7 +84,7 @@ def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root:
             log.warning("Cached storyboard failed validation")
     if cloud:
         try:
-            plan = cloud.plan(brief, assets.images, assets.posters)
+            plan = cloud.plan(brief, assets.images, assets.posters, brand_context=brand_context)
             _json(dest, plan.model_dump())
             cache.save("storyboard.json", dest)
             return plan, "gemini"
@@ -542,7 +543,28 @@ def generate(
         cache_key = _cache_key(brief, assets)
         cache = Cache(storage if real else None, cache_key)
         track = choose_music(brief.tone)
-        plan, plan_source = _plan(brief, assets, cache, cloud, root, bpm=track["bpm"])
+
+        # Task 7: Build brand profile from brief using the intelligence layer.
+        # This enriches planning and is stored in plan.json for transparency.
+        brand_profile_data: dict = {}
+        try:
+            from vidgen.cinematic.intelligence import BrandAnalyst
+            brief_dict = {
+                "business_name": brief.business_name,
+                "product_or_service": brief.product_or_service,
+                "offer": brief.offer,
+                "target_audience": brief.target_audience,
+                "tone": brief.tone,
+                "brand_colors": brief.brand_colors.model_dump(),
+                "language": brief.language,
+                "marketing_objective": f"Create a {brief.duration}s commercial for {brief.business_name}",
+            }
+            brand_profile_data = BrandAnalyst()(brief_dict).model_dump()
+        except Exception as exc:
+            notes.append(f"BrandAnalyst unavailable ({type(exc).__name__})")
+
+        plan, plan_source = _plan(brief, assets, cache, cloud, root, bpm=track["bpm"],
+                                  brand_context=brand_profile_data or None)
         plan_key = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()[:24]
         cache = Cache(cache.storage, f"{cache_key}/{plan_key}")
 
@@ -606,6 +628,7 @@ def generate(
             "sfx_events": sfx_events,
             "voice_options": voice_options,
             "veo_plan": veo_plan,
+            "brand_profile": brand_profile_data or None,
             "shots": [
                 {
                     **shot.model_dump(),

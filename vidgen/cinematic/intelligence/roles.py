@@ -1295,15 +1295,21 @@ class ArtDirector:
 
     def __call__(self, brand: BrandProfile, concept: CinematicConcept) -> VisualIdentity:
         from vidgen.cinematic.schema import color_script_for
-        tone = brand.personality.tone_of_voice
+
+        def _fit(text: str, limit: int = 190) -> str:
+            """Truncate to stay under the ShortText bound."""
+            text = " ".join((text or "").split())
+            return text[:limit].rstrip()
+
+        tone = _fit(brand.personality.tone_of_voice, 80)
         return VisualIdentity(
             color_script=color_script_for(tone),
-            lighting_rules=f"One motivated practical source. Shadows left dark. Tone: {tone}.",
-            lens_language="35mm and 50mm equivalents. Tactile rendering. No signature flare.",
-            camera_language=f"Deliberate movement. {concept.cinematic_language}",
-            grade_direction=f"Grade matches {tone} tone. Limited palette.",
-            texture_and_surface="Tactile, handled surfaces. No synthetic sheen.",
-            negative_space="Intentional negative space. The frame breathes.",
+            lighting_rules=_fit(f"One motivated practical source. Shadows left dark. Tone: {tone}."),
+            lens_language=_fit("35mm and 50mm equivalents. Tactile rendering. No signature flare."),
+            camera_language=_fit(f"Deliberate movement. {concept.cinematic_language}"),
+            grade_direction=_fit(f"Grade matches {tone} tone. Limited palette."),
+            texture_and_surface=_fit("Tactile, handled surfaces. No synthetic sheen."),
+            negative_space=_fit("Intentional negative space. The frame breathes."),
         )
 
 

@@ -1,115 +1,151 @@
-# VidGen Promo
+# VidGen Agent V2
 
-Render a 15- or 30-second promotional video with client media, timed narration,
-licensed music, burned-in captions, and a branded CTA. The CLI and API use the
-same promo renderer.
+Autonomous AI cinematic production system. Generates premium promotional films from a business brief — from brand analysis and concept development through storyboard, keyframe generation, video production, evaluation, editing, and final delivery.
 
-## Run locally
+## Pipelines
 
-Install Python 3.11+, FFmpeg with libass, and eSpeak NG. Install fontconfig and
-Noto fonts for scripts outside the bundled Inter font's coverage.
+| Command | Duration | Input | Description |
+|---|---|---|---|
+| `promo` | 15–30s | Client media (photos, clips, logo) | Beat-synced promotional video |
+| `cinematic` | 30–60s | Story and tone | Art-directed film with 3 approval gates |
+| `ad` | 8–180s | Business name and brief | Text-to-video commercial (Veo segments) |
 
-```bash
-python -m pip install -r requirements.txt
-python -m vidgen.cli promo --brief examples/coffee_shop.json --out out/
-```
+## Quick start
 
-Simulation is the default. Add `--simulation` to force it locally regardless of
-your deployment environment. It uses local speech, the original demo artwork or
-your supplied assets, licensed music, and the full timing, compositor and media
-checks. The three portfolio briefs describe fictional brands and use reserved
-`.example` destinations. Their original artwork, logo designs, and music were
-generated locally by [scripts/make_demo_media.py](scripts/make_demo_media.py).
-
-## Brief
-
-See [examples/coffee_shop.json](examples/coffee_shop.json) for a complete brief.
-
-- Provide `business_name`, `product_or_service`, `offer`, `target_audience`,
-  `tone`, `cta_text`, and at least one of `cta_url` or `cta_phone`.
-- Provide a logo file, three `brand_colors` (`primary`, `secondary`, `accent`),
-  and 1–8 sharp product, staff, or location photos. Photos need a short edge of
-  at least 480 px and a long edge of at least 720 px. Up to eight clips may be
-  supplied. CLI paths in a brief are relative to the JSON file.
-- Optional `language` is a locale such as `en-US`. Choose `duration` of 15 or
-  30 seconds and one or more `aspect_ratios` from `9:16`, `16:9`, and `1:1`.
-  The defaults are 15 seconds and vertical.
-- Optional `voiceover_lines` supplies approved copy for the hook, problem,
-  solution, proof or offer, and CTA. Keep the hook to about four words and aim
-  for around 2.3 words per second across the whole ad. Optional `headlines`
-  supplies five approved on-screen lines of up to six words each.
-- To pass fields directly, see `python -m vidgen.cli promo --help`. Flags
-  override the corresponding brief fields.
-
-The output directory contains the requested `final_9x16.mp4`, `final_16x9.mp4`,
-or `final_1x1.mp4`, plus `thumbnail.jpg`, `captions.srt`, `contact_sheet.jpg`,
-`plan.json`, `cost_report.json`, and `qa_report.md`. The plan includes actual
-frame-derived cut times and narration offsets. The QA report records visual
-sources, rubric scores and any warnings. An output with unresolved local checks
-is returned alongside its warnings for review.
-
-## Paid workflow
-
-Set both `FILM_MODE=production` and `ALLOW_REAL_GENERATION=true` to enable paid
-model calls. Gemini plans the ad and reviews raw frames. The renderer starts
-with client media and uses code to draw words and branding. Gemini 3.5 Flash
-and Gemini 3.1 Flash Image default to the US multi-region, with Veo in
-`GOOGLE_CLOUD_LOCATION`. Veo can animate
-approved first frames after usable timed cloud narration is available. A
-secondary b-roll beat can use text-to-video as a final option. Failed takes
-get up to two targeted retries before the renderer uses still motion.
-
-Cloud TTS tries Chirp 3 HD first and aligns the exact script with
-Cloud Speech-to-Text word offsets. If alignment fails, the full read uses
-a timepoint-capable voice or local speech if needed. QA identifies the voice source. The edit protects the
-first two seconds and a minimum two-second end card, uses narration time to
-fit the other beats, and can snap nearby cuts to the music beat. The mix
-targets −14 LUFS with headroom for AAC encoding and ducks music by 12 dB.
-
-Cloud spend is checked before every paid attempt, including provider retries.
-Defaults are 12 Gemini calls, 16 image calls, 8 Veo clips, 14 TTS calls, and a
-strict USD 15 job ceiling. Reservations are conservative estimates rather than
-billing receipts. Set model-specific reservation rates before changing models
-or resolutions. Storage and compute costs are billed separately. Approved
-storyboards, keyframes, and takes use a versioned GCS cache keyed by brief,
-assets, and model settings.
-
-Provider pricing. [Gemini platform](https://cloud.google.com/model-garden/pricing)
-[Cloud Text-to-Speech](https://cloud.google.com/text-to-speech/pricing), and
-[Cloud Speech-to-Text](https://cloud.google.com/speech-to-text/pricing).
-
-## API
-
-Run with `VIDGEN_API_KEY=<secret> uvicorn main:app`. Send the brief as JSON
-with an `Authorization: Bearer <secret>` header. API media must be image/video
-base64 data URLs or objects under `gs://<configured-bucket>/inputs/`.
-The API accepts up to 18 MiB of encoded inline media per request. Use bucket
-inputs for larger assets.
+Install Python 3.11+, FFmpeg with libass, and eSpeak NG.
 
 ```bash
-curl -X POST http://localhost:8000/generate \
-  -H "Authorization: Bearer ${VIDGEN_API_KEY}" \
-  -H 'Content-Type: application/json' \
-  --data-binary @api-brief.json
-
-curl -H "Authorization: Bearer ${VIDGEN_API_KEY}" \
-  http://localhost:8000/jobs/<job_id>
+pip install -r requirements.txt
 ```
 
-`POST /generate` returns HTTP 202 with a job ID. Poll the job for `queued`,
-`running`, `completed`, `completed_with_warnings`, or `failed`. The default
-limit is four accepted submissions per minute. The local API provides
-authenticated download URLs and holds status in the running API process.
-Cloud Run dispatches an independent worker and stores state, outputs, and the
-shared rate counter in Cloud Storage. See
-[scripts/iam_requirements.md](scripts/iam_requirements.md) before deploying.
+### Promo (simulation, no paid calls)
+
+```bash
+python -m vidgen.cli promo --brief examples/coffee_shop.json --out out/coffee
+```
+
+### LAMLAB technology brief
+
+```bash
+python -m vidgen.cli promo --brief examples/lamlab.json --out out/lamlab
+```
+
+### Cinematic (simulation)
+
+```bash
+python -m vidgen.cli cinematic \
+  --company "LAMLAB" \
+  --story "AI-powered lab automation for research scientists" \
+  --tone "Precise, confident, modern" \
+  --duration 30 \
+  --out out/lamlab-cinematic \
+  --simulation
+```
+
+### Text-to-video ad (simulation, approval gate)
+
+```bash
+python -m vidgen.cli ad \
+  --business "LAMLAB" \
+  --prompt "30-second technology advertisement for lab automation platform" \
+  --duration 30 \
+  --budget-usd 10 \
+  --out out/lamlab-ad \
+  --simulation
+```
+
+## Production mode
+
+Set both environment variables to enable paid model calls:
+
+```bash
+export FILM_MODE=production
+export ALLOW_REAL_GENERATION=true
+export GOOGLE_CLOUD_PROJECT=your-project-id
+```
+
+Veo calls only run after explicit approval (`--approve` or `approved=True`).
+Every paid call checks budget limits before submitting.
+
+## Creative intelligence layer
+
+V2 adds an AI creative intelligence layer at `vidgen/cinematic/intelligence/`:
+
+- **BrandAnalyst** — extracts brand profile from brief without inventing facts
+- **CampaignStrategist** — campaign theme and messaging hierarchy
+- **CreativeDirector** — 5 distinct ranked concepts with emotional hooks
+- **TreatmentWriter** — shot-level treatment with unique narrative purpose per shot
+- **ImageCritic / VideoCritic** — multimodal evaluation with 85/100 acceptance threshold
+- **CorrectionEngine** — targeted defect diagnosis; escalates at retry limit
+- **ProductionBible** — versioned creative constitution with asset provenance
+
+## Project brief format
+
+See `examples/coffee_shop.json`, `examples/lamlab.json`, or `examples/saas_product.json`.
+
+Required: `business_name`, `product_or_service`, `offer`, `target_audience`, `tone`, `cta_text`, `cta_url` or `cta_phone`, `brand_colors`, `logo`, at least one `image`.
+
+Optional: `voiceover_lines`, `headlines`, `duration` (15 or 30), `aspect_ratios`, `language`.
 
 ## Tests
 
 ```bash
-python -m pytest -q
+# Fast tests (no FFmpeg, no GCP)
+python -m pytest tests/test_config.py tests/test_rate_limit.py \
+  tests/test_config_env.py tests/test_intelligence.py -q
+
+# Schema and unit tests
+python -m pytest tests/test_promo.py::test_valid_storyboard_and_paid_editor_constraints
+python -m pytest tests/test_cinematic.py::test_concept_gate_writes_a_board_and_makes_no_paid_call
+python -m pytest tests/test_ads.py::test_approval_gate_stops_before_any_veo_call
 ```
 
-The suite includes the unchanged sci-fi regression behavior through its
-legacy module, plus promo schema, timing, budget, crop, visual QA, API, and
-end-to-end simulation checks.
+## API
+
+```bash
+VIDGEN_API_KEY=secret uvicorn main:app
+
+curl -X POST http://localhost:8000/generate \
+  -H "Authorization: Bearer secret" \
+  -H 'Content-Type: application/json' \
+  --data-binary @api-brief.json
+```
+
+## Documentation
+
+- `docs/AUDIT.md` — repository audit findings
+- `docs/ARCHITECTURE.md` — system design
+- `docs/GCP_SETUP.md` — Google Cloud setup and model identifiers
+- `docs/QUALITY_EVALUATION.md` — evaluation criteria and thresholds
+- `docs/BENCHMARKING.md` — benchmarking framework
+- `docs/IMPLEMENTATION_REPORT.md` — implementation progress and known limitations
+
+## Configuration
+
+Key environment variables (see `vidgen/config.py` for all settings):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FILM_MODE` | `simulation` | Set to `production` for paid calls |
+| `ALLOW_REAL_GENERATION` | `false` | Also set to `true` for paid calls |
+| `GOOGLE_CLOUD_PROJECT` | (from ADC) | GCP project |
+| `GOOGLE_CLOUD_LOCATION` | `us-central1` | Vertex AI region |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model |
+| `VEO_MODEL` | `veo-3.1-generate-001` | Veo model |
+| `PROMO_IMAGE_MODEL` | `imagen-3.0-generate-002` | Image generation model |
+| `JOB_BUDGET_USD` | `15` | Per-job dollar ceiling (promo/ads) |
+| `CINEMATIC_JOB_BUDGET_USD` | `300` | Per-job dollar ceiling (cinematic) |
+
+Both `FILM_MODE=production` and `ALLOW_REAL_GENERATION=true` are required
+for any paid call. Neither flag alone is sufficient.
+
+## Known limitations
+
+- Full test suite (`pytest`) times out in environments without a fast FFmpeg build.
+  Run specific modules as shown above.
+- Multimodal keyframe evaluation is wired into the cinematic pipeline in production
+  mode. In simulation mode it returns neutral non-approving scores.
+- Bengali TTS (bn-BD, bn-IN) has not been verified against current Chirp 3 HD availability.
+- Benchmarking results require live GCP runs; no actual generated films have been
+  evaluated yet. Structural quality improvements are confirmed by unit tests.
+
