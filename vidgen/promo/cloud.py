@@ -51,25 +51,44 @@ class Cloud:
     def _json(self, parts, schema: type, operation: str) -> dict:
         # Use JSON-mode without strict schema (Gemini schema validation bug)
         # Add explicit JSON structure description to prompt
-        response = call_with_retry(
-            lambda: self.client.models.generate_content(
-                model=settings.PROMO_GEMINI_MODEL, contents=parts,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    max_output_tokens=6144, temperature=0.3,
-                ),
-            ),
-            "gemini", settings.PROMO_GEMINI_MODEL, operation, max_attempts=2,
-            before_attempt=lambda: self.budget.reserve("gemini", operation),
-        )
+        # Retry on malformed JSON (not just API errors)
+        max_generation_attempts = 3
+        last_error = None
         
-        # Parse and validate with repair
-        return parse_gemini_response(
-            response.text,
-            schema,
-            allow_repair=True,
-            max_repair_attempts=2
-        ).model_dump()
+        for attempt in range(max_generation_attempts):
+            try:
+                response = call_with_retry(
+                    lambda: self.client.models.generate_content(
+                        model=settings.PROMO_GEMINI_MODEL, contents=parts,
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                            max_output_tokens=6144, temperature=0.3,
+                        ),
+                    ),
+                    "gemini", settings.PROMO_GEMINI_MODEL, operation, max_attempts=2,
+                    before_attempt=lambda: self.budget.reserve("gemini", operation),
+                )
+                
+                # Parse and validate with repair
+                return parse_gemini_response(
+                    response.text,
+                    schema,
+                    allow_repair=True,
+                    max_repair_attempts=2
+                ).model_dump()
+                
+            except json.JSONDecodeError as exc:
+                last_error = exc
+                if attempt < max_generation_attempts - 1:
+                    import logging
+                    log = logging.getLogger(__name__)
+                    log.warning(f"Gemini returned malformed JSON (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
+                    continue
+                else:
+                    raise
+        
+        # Should not reach here, but for safety
+        raise last_error if last_error else RuntimeError("JSON generation failed")
 
     @staticmethod
     def _picture(path: Path):
