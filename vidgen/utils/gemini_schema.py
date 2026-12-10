@@ -194,33 +194,33 @@ def repair_gemini_response(
     raw_json: str,
     expected_model: Type[T],
     validation_error: ValidationError,
-    max_creative_repairs: int = 2
+    max_creative_repairs: int = 0
 ) -> dict[str, Any] | None:
     """
     Attempt bounded repair of Gemini response based on validation errors.
     
-    Repair strategies:
-    - Normalize wrapper objects and array responses
-    - Provide default values for missing optional fields
-    - Coerce types for simple mismatches (string to int, etc.)
-    - Map invalid enum values to valid ones
-    - Convert "none"/"null" strings to None
-    - Adjust boundary violations (asset_index=0 -> 1)
-    - Truncate overly long strings intelligently
+    SAFE STRUCTURAL REPAIRS (always applied):
+    - Type coercion: "1" → 1, "2.5" → 2.5
+    - Null handling: "none", "null", "" → None
+    - Semantic int mapping: "center" → 0 (unambiguous)
+    - Boundary fix: asset_index=0 → 1 (minimum constraint)
     
-    Does NOT:
-    - Invent missing creative content
-    - Substitute deterministic templates
-    - Hallucinate required fields
+    UNSAFE SEMANTIC CHANGES (disabled by default):
+    - DO NOT substitute arbitrary enum values
+    - DO NOT truncate creative fields (descriptions, prompts, rationale)
+    - DO NOT invent missing required fields
+    - DO NOT replace failed decisions with defaults
+    
+    For semantic errors, return None to trigger Gemini retry with correction prompt.
     
     Args:
         raw_json: Raw JSON string from Gemini
         expected_model: Pydantic model class
         validation_error: Original validation error
-        max_creative_repairs: Maximum repairs requiring creative decisions
+        max_creative_repairs: Semantic repairs allowed (default 0 = structural only)
         
     Returns:
-        Repaired dict if successful, None if repair not possible
+        Repaired dict if safe repair possible, None otherwise
     """
     try:
         data = normalize_gemini_response(raw_json, expected_model)
@@ -229,20 +229,16 @@ def repair_gemini_response(
     
     # Parse validation errors
     errors = validation_error.errors()
-    log.info(f"Attempting repair for {len(errors)} validation errors")
+    log.info(f"Attempting structural repair for {len(errors)} validation errors")
     
-    # Group errors by location for efficient repair
-    error_map = {}
+    # Classify errors as structural (safe) vs semantic (unsafe)
+    structural_repairs = 0
+    semantic_errors = []
+    
     for error in errors:
         location = tuple(error['loc'])
-        if location not in error_map:
-            error_map[location] = []
-        error_map[location].append(error)
-    
-    repairs_made = 0
-    creative_repairs = 0  # Only count repairs that make creative decisions
-    
-    for location, error_list in error_map.items():
+        error_type = error['type']
+        
         # Navigate to the field
         current = data
         parent = None
@@ -276,163 +272,95 @@ def repair_gemini_response(
         else:
             continue
         
-        for error in error_list:
-            error_type = error['type']
-            
-            # Handle missing fields (creative decision - counts toward limit)
-            if error_type == 'missing':
-                if creative_repairs >= max_creative_repairs or is_list_item:
-                    continue
-                schema = expected_model.model_json_schema()
-                field_schema = schema.get('properties', {}).get(field_name, {})
-                if 'default' in field_schema:
-                    current[field_name] = field_schema['default']
-                    repairs_made += 1
-                    creative_repairs += 1
-                    log.info(f"Repaired missing field '{field_name}' with default")
-            
-            # Handle string too long (mechanical truncation - no limit)
-            elif error_type == 'string_too_long':
-                if isinstance(value, str):
-                    max_length = error.get('ctx', {}).get('max_length', 200)
-                    # Truncate at word boundary with ellipsis indicator
-                    if len(value) > max_length:
-                        truncated = value[:max_length-3].rsplit(' ', 1)[0] + '...'
-                        if is_list_item:
-                            current[field_name] = truncated
-                        else:
-                            current[field_name] = truncated
-                        repairs_made += 1
-                        log.info(f"Truncated '{field_name}' from {len(value)} to {len(truncated)} chars")
-            
-            # Handle type parsing errors (mechanical - no limit)
-            elif error_type in ('int_parsing', 'float_parsing'):
-                if isinstance(value, str):
-                    # Semantic mappings for common string representations
-                    semantic_int_mappings = {
-                        'center': 0, 'centre': 0, 'middle': 0,
-                        'left': 1, 'right': 2,
-                        'top': 3, 'bottom': 4,
-                        'none': 0, 'null': 0, 'default': 0,
-                    }
-                    
-                    lower_value = value.lower().strip()
-                    if lower_value in semantic_int_mappings and error_type == 'int_parsing':
-                        mapped_value = semantic_int_mappings[lower_value]
-                        if is_list_item:
-                            current[field_name] = mapped_value
-                        else:
-                            current[field_name] = mapped_value
-                        repairs_made += 1
-                        log.info(f"Mapped '{value}' -> {mapped_value} for '{field_name}'")
-                    elif lower_value in ('none', 'null', 'n/a', ''):
-                        if is_list_item:
-                            current[field_name] = None
-                        else:
-                            current[field_name] = None
-                        repairs_made += 1
-                        log.info(f"Converted '{value}' to None for '{field_name}'")
+        # === STRUCTURAL REPAIRS (safe, always applied) ===
+        
+        # Type coercion: unambiguous string-to-number
+        if error_type in ('int_parsing', 'float_parsing'):
+            if isinstance(value, str):
+                # Semantic mappings for common string representations
+                semantic_int_mappings = {
+                    'center': 0, 'centre': 0, 'middle': 0,
+                    'left': 1, 'right': 2,
+                    'top': 3, 'bottom': 4,
+                }
+                
+                lower_value = value.lower().strip()
+                if lower_value in semantic_int_mappings and error_type == 'int_parsing':
+                    mapped_value = semantic_int_mappings[lower_value]
+                    if is_list_item:
+                        current[field_name] = mapped_value
                     else:
-                        # Attempt numeric coercion
-                        try:
-                            if error_type == 'int_parsing':
-                                parsed = int(value)
-                            else:
-                                parsed = float(value)
-                            if is_list_item:
-                                current[field_name] = parsed
-                            else:
-                                current[field_name] = parsed
-                            repairs_made += 1
-                            log.info(f"Coerced '{field_name}' from string to number")
-                        except (ValueError, TypeError):
-                            log.warning(f"Cannot coerce '{field_name}' value: {value}")
-            
-            # Handle greater_than_equal constraint violations (mechanical - no limit)
-            elif error_type == 'greater_than_equal':
-                min_value = error.get('ctx', {}).get('ge')
-                if min_value is not None and isinstance(value, (int, float)):
-                    # Adjust boundary violations (e.g., asset_index=0 should be 1)
-                    if value < min_value:
-                        adjusted = min_value
-                        if is_list_item:
-                            current[field_name] = adjusted
-                        else:
-                            current[field_name] = adjusted
-                        repairs_made += 1
-                        log.info(f"Adjusted '{field_name}' from {value} to {adjusted} (minimum: {min_value})")
-            
-            # Handle literal/enum errors (mechanical mapping - no limit)
-            elif error_type == 'literal_error':
-                if isinstance(value, str):
-                    # Comprehensive enum value mappings
-                    enum_mappings = {
-                        # Motion mappings
-                        'pan_zoom': 'push_in',
-                        'zoom_in': 'push_in',
-                        'zoom_out': 'pull_back',
-                        'slide_left': 'pan_left',
-                        'slide_right': 'pan_right',
-                        'pan_up': 'pan_right',  # Approximate horizontal motion
-                        'pan_down': 'pan_left',  # Approximate horizontal motion
-                        'ken_burns_accent': 'static',
-                        'punch_in': 'push_in',
-                        'dolly_in': 'push_in',
-                        'dolly_out': 'pull_back',
-                        'track_left': 'pan_left',
-                        'track_right': 'pan_right',
-                        'none': 'static',
-                        'still': 'static',
-                        'stationary': 'static',
-                        # Edit technique mappings
-                        'cut': 'trim',
-                        'dissolve': 'trim',
-                        'fade': 'trim',
-                        'static': 'trim',  # Edit technique, not motion
-                        'crop': 'fallback_crop',
-                        'match': 'match_cut',
-                    }
-                    
-                    lower_value = value.lower().strip()
-                    if lower_value in enum_mappings:
-                        mapped = enum_mappings[lower_value]
-                        if is_list_item:
-                            current[field_name] = mapped
-                        else:
-                            current[field_name] = mapped
-                        repairs_made += 1
-                        log.info(f"Mapped enum '{value}' -> '{mapped}' for '{field_name}'")
+                        current[field_name] = mapped_value
+                    structural_repairs += 1
+                    log.info(f"Structural repair: '{value}' → {mapped_value} for '{field_name}'")
+                elif lower_value in ('none', 'null', 'n/a', ''):
+                    if is_list_item:
+                        current[field_name] = None
                     else:
-                        # Try to extract valid values from error context
-                        expected_values = error.get('ctx', {}).get('expected', '')
-                        if expected_values and isinstance(expected_values, str):
-                            # Parse "X or Y or Z" format carefully
-                            # Split by ' or ' and clean quotes
-                            parts = expected_values.split(' or ')
-                            valid_values = []
-                            for part in parts:
-                                cleaned = part.strip().strip("'\"")
-                                if cleaned and not cleaned.startswith('...'):
-                                    valid_values.append(cleaned)
-                            
-                            if valid_values:
-                                # Use first valid value as fallback (creative decision)
-                                if creative_repairs >= max_creative_repairs:
-                                    continue
-                                fallback = valid_values[0]
-                                if is_list_item:
-                                    current[field_name] = fallback
-                                else:
-                                    current[field_name] = fallback
-                                repairs_made += 1
-                                creative_repairs += 1
-                                log.info(f"Used fallback enum '{fallback}' for '{field_name}' (was '{value}')")
+                        current[field_name] = None
+                    structural_repairs += 1
+                    log.info(f"Structural repair: '{value}' → None for '{field_name}'")
+                else:
+                    # Attempt numeric coercion (safe if parseable)
+                    try:
+                        if error_type == 'int_parsing':
+                            parsed = int(value)
+                        else:
+                            parsed = float(value)
+                        if is_list_item:
+                            current[field_name] = parsed
+                        else:
+                            current[field_name] = parsed
+                        structural_repairs += 1
+                        log.info(f"Structural repair: coerced '{field_name}' from string to number")
+                    except (ValueError, TypeError):
+                        # Cannot coerce - semantic error
+                        semantic_errors.append((location, error_type, f"Cannot coerce '{value}' to number"))
+        
+        # Boundary adjustments: minimum constraint violations
+        elif error_type == 'greater_than_equal':
+            min_value = error.get('ctx', {}).get('ge')
+            if min_value is not None and isinstance(value, (int, float)):
+                if value < min_value:
+                    adjusted = min_value
+                    if is_list_item:
+                        current[field_name] = adjusted
+                    else:
+                        current[field_name] = adjusted
+                    structural_repairs += 1
+                    log.info(f"Structural repair: adjusted '{field_name}' from {value} to {adjusted}")
+        
+        # === SEMANTIC ERRORS (unsafe, flagged for Gemini retry) ===
+        
+        # String too long: DO NOT auto-truncate creative content
+        elif error_type == 'string_too_long':
+            max_length = error.get('ctx', {}).get('max_length')
+            semantic_errors.append((location, error_type, f"String length {len(value)} exceeds {max_length} chars"))
+        
+        # Literal/enum errors: DO NOT substitute arbitrary values
+        elif error_type == 'literal_error':
+            expected = error.get('ctx', {}).get('expected', '')
+            semantic_errors.append((location, error_type, f"Invalid enum value '{value}', expected one of {expected}"))
+        
+        # Missing required fields: DO NOT invent content
+        elif error_type == 'missing':
+            semantic_errors.append((location, error_type, f"Missing required field '{field_name}'"))
+        
+        # Other errors: semantic
+        else:
+            semantic_errors.append((location, error_type, error.get('msg', 'Unknown error')))
     
-    if repairs_made > 0:
-        log.info(f"Made {repairs_made} repairs ({creative_repairs} creative)")
+    if semantic_errors:
+        log.warning(f"Found {len(semantic_errors)} semantic errors requiring Gemini correction:")
+        for location, err_type, msg in semantic_errors[:5]:
+            log.warning(f"  - {location}: {msg}")
+        return None  # Trigger retry with correction prompt
+    
+    if structural_repairs > 0:
+        log.info(f"Made {structural_repairs} safe structural repairs")
         return data
     else:
-        log.warning("No repairs possible")
+        log.warning("No safe structural repairs possible")
         return None
 
 
@@ -441,23 +369,33 @@ def parse_gemini_response(
     expected_model: Type[T],
     *,
     allow_repair: bool = True,
-    max_repair_attempts: int = 2
+    gemini_retry_fn: callable | None = None
 ) -> T:
     """
-    Parse and validate Gemini JSON response with optional repair.
+    Parse and validate Gemini JSON response with structural repair only.
     
     Process:
-    1. Normalize common response variations
+    1. Normalize common response variations (wrapper objects, arrays)
     2. Validate with Pydantic model
-    3. If validation fails and repair allowed, attempt bounded repair
-    4. Re-validate repaired response
-    5. Fail explicitly if valid result cannot be obtained
+    3. If validation fails:
+       - Attempt safe structural repairs (type coercion, boundary fixes)
+       - If semantic errors remain, return None to trigger Gemini retry
+    
+    Safe structural repairs:
+    - String "1" → int 1
+    - String "center" → int 0
+    - asset_index=0 → 1
+    
+    Unsafe semantic changes (triggers retry):
+    - String length violations (truncation loses content)
+    - Invalid enum values (substitution changes intent)
+    - Missing required fields (invention is hallucination)
     
     Args:
         raw_json: Raw JSON string from Gemini
         expected_model: Pydantic model class
-        allow_repair: Whether to attempt repair on validation failure
-        max_repair_attempts: Maximum creative repair attempts (mechanical repairs unlimited)
+        allow_repair: Whether to attempt structural repair (default True)
+        gemini_retry_fn: Optional callback to retry with correction prompt
         
     Returns:
         Validated Pydantic model instance
@@ -476,16 +414,19 @@ def parse_gemini_response(
         if not allow_repair:
             raise
         
-        # Attempt repair
+        # Attempt safe structural repair
         repaired_data = repair_gemini_response(
             raw_json,
             expected_model,
             exc,
-            max_creative_repairs=max_repair_attempts
+            max_creative_repairs=0  # Structural only
         )
         
         if repaired_data is None:
-            log.error("Response repair failed")
+            log.error("Structural repair failed or semantic errors detected")
+            # If Gemini retry available, let caller handle it
+            if gemini_retry_fn:
+                log.info("Semantic errors require Gemini correction, not automatic repair")
             raise
         
         # Validate repaired response

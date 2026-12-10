@@ -69,12 +69,11 @@ class Cloud:
                     before_attempt=lambda: self.budget.reserve("gemini", operation),
                 )
                 
-                # Parse and validate with repair
+                # Parse and validate with structural repair only
                 return parse_gemini_response(
                     response.text,
                     schema,
-                    allow_repair=True,
-                    max_repair_attempts=2
+                    allow_repair=True
                 ).model_dump()
                 
             except json.JSONDecodeError as exc:
