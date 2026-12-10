@@ -114,11 +114,13 @@ curl -X POST http://localhost:8000/generate \
 ## Documentation
 
 - `docs/AUDIT.md` — repository audit findings
+- `docs/REQUIREMENTS_MATRIX.md` — requirement-by-requirement verification status
 - `docs/ARCHITECTURE.md` — system design
 - `docs/GCP_SETUP.md` — Google Cloud setup and model identifiers
 - `docs/QUALITY_EVALUATION.md` — evaluation criteria and thresholds
 - `docs/BENCHMARKING.md` — benchmarking framework
-- `docs/IMPLEMENTATION_REPORT.md` — implementation progress and known limitations
+- `docs/LAMLAB_BENCHMARK.md` — live benchmark spec ($25 hard cap, not executed)
+- `docs/IMPLEMENTATION_REPORT.md` — implementation progress, test evidence, known limitations
 
 ## Configuration
 
