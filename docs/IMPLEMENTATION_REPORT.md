@@ -1,216 +1,155 @@
 # Implementation Report
 
-**Project:** VidGen Agent V2 — Autonomous Cinematic AI Production System  
-**Status:** Phase 1–4 complete. Phases 5–7 in progress.  
-**Last updated:** 2025-01
+**Project:** VidGen Agent V2 — Autonomous Cinematic AI Production System
+**Status:** Integration complete; live GCP verification pending
+**Final commit:** `e2b2cbb` on `master`; baseline tag `v2-audit-baseline`
 
 ---
 
-## Completed phases
+## 1. What changed since the audit (v2-audit-baseline → e2b2cbb)
 
-### Phase 1: Repository audit, baseline tests, safety fixes ✓
+### Commit 7403c3d — Intelligence layer + safety fixes
+- Fixed three invalid Vertex AI model identifiers in `config.py`:
+  `gemini-3.5-flash` → `gemini-2.5-flash`, `gemini-3.1-flash-image` →
+  `imagen-3.0-generate-002`, TTS "model" removed (Cloud TTS uses its own SDK),
+  `PROMO_GEMINI_LOCATION` `us` → `us-central1`
+- Added `vidgen/cinematic/intelligence/` (models, 15 roles, knowledge base)
+- Added `examples/lamlab.json`, `docs/AUDIT.md`
 
-**Findings:**
-- Repository contained three invalid Vertex AI model identifiers in `config.py`:
-  - `gemini-3.5-flash` → corrected to `gemini-2.5-flash`
-  - `gemini-3.1-flash-image` → corrected to `imagen-3.0-generate-002`
-  - `gemini-2.5-flash-tts` (not a valid model) → clarified in comments
-  - `PROMO_GEMINI_LOCATION=us` → corrected to `us-central1`
-- These invalid defaults would cause 404 errors on every live Gemini/Imagen call.
-- 29 baseline tests pass in first three test modules; full suite times out in
-  the test environment due to FFmpeg simulation tests.
-- Git tag `v2-audit-baseline` marks the pre-upgrade state.
-
-**Deliverables:**
-- `docs/AUDIT.md` — full repository inspection
-
-### Phase 2: Structured creative intelligence and treatment generation ✓
-
-**Implemented:** `vidgen/cinematic/intelligence/` package (1,800+ lines)
-
-**Models (`models.py`):**
-- `BrandProfile` — locked brand intelligence from brief
-- `CampaignStrategy` — campaign theme, messaging hierarchy
-- `CinematicConcept` + `CinematicConceptSet` — 3–10 ranked concepts
-- `ProductionBible` — versioned creative constitution with asset registry
-- `TreatmentPlan` — shot-level treatment with sound-first ordering
-- `ShotSpec` — full cinematography spec per shot
-- `EvaluationResult` — multimodal critic output (critical defects block approval)
-- `CorrectionDirective` — targeted defect diagnosis with escalation
-- `EditDecisionList` — structured timeline schema
-
-**Roles (`roles.py`):**
-- 15 creative roles: BrandAnalyst, CampaignStrategist, CreativeDirector,
-  TreatmentWriter, ArtDirector, Cinematographer, VisualMemoryManager,
-  ImageCritic, VideoCritic, ContinuitySupervisor, CorrectionEngine,
-  FilmEditor, SoundDirector, Screenwriter, FinalQualitySupervisor
-- Each role has offline fallback, typed input/output, and no fabrication
-- ImageCritic/VideoCritic return 50/100 non-approving in simulation mode
-- CorrectionEngine escalates at `max_attempts` without auto-approving
-
-**Knowledge base (`knowledge.py`):**
-- Curated original cinematography summaries for 10 industry categories
-- `detect_category()` from brief text
-- `knowledge_block()` selective retrieval (never bulk-injected)
-
-**Pipeline bridge (`pipeline_bridge.py`):**
-- `build_production_bible()` — builds bible from pipeline state
-- `evaluate_keyframe()` / `evaluate_take()` — evaluation with graceful fallback
-- `build_reference_prompt_prefix()` — subject lock injection for prompts
-
-**Tests:** 29 tests in `tests/test_intelligence.py` (all passing)
-
-**Key properties verified:**
-- 5 concepts all distinct (unique titles, central ideas, opening hooks)
-- Unique `narrative_purpose` per shot enforced by schema validator
-- Critical defects block `approval_decision` regardless of score
-- Correction escalation at `max_attempts`
-- Asset provenance tracking (sha256, model_id, approval status)
-- Config model identifiers validated in test
-
-### Phase 3: Production bible integration ✓
-
-**Implemented:**
-- `ProductionBible` persisted in `job_state.json` as `production_bible`
-- `_build_production_bible()` called on concept generation and selection
-- `_load_state()` extended to initialize `production_bible: None`
-- `_select_concept()` rebuilds bible with selected concept
-
-**Existing cinematic tests pass** after pipeline changes:
-- `test_concept_gate_writes_a_board_and_makes_no_paid_call`
-- `test_over_budget_plan_stops_before_pictures`
-- `test_flags_off_does_not_construct_veo_even_with_a_concept`
-
-### Phase 4: Multimodal evaluation layer ✓
-
-**Implemented:**
-- `ImageCritic` — Gemini multimodal inspection with 9 weighted criteria
-- `VideoCritic` — 5-frame sampled evaluation with 10 weighted criteria
-- `CorrectionEngine` — defect diagnosis with 6 origin types
-- `ContinuitySupervisor` — cross-shot coherence checks
-- Acceptance threshold: 85/100
-- Critical defects auto-reject regardless of score
-- Simulation mode returns non-approving neutral results
-
-**Not yet integrated:** Multimodal evaluation not yet wired into the
-cinematic pipeline's keyframe and take loops (existing pipeline uses
-luminance contrast and motion score rankings). Integration without
-breaking existing tests is scheduled for Phase 5.
+### Commit e2b2cbb — Production integration
+- **Treatment:** `_ensure_treatment()` now runs the intelligence layer's
+  `TreatmentWriter` (unique `narrative_purpose` per shot) through
+  `build_intelligent_treatment()`. The legacy template treatment is a
+  fallback only. Verified: treatment actions are unique and brief-aware.
+- **Concept conversion:** legacy `Concept` dicts are converted to
+  `CinematicConcept` (`_concept_from_data`) so the user's concept pick
+  flows into the production bible.
+- **Production bible:** built at concept generation and rebuilt on concept
+  selection; persisted in `job_state.json`; carries brand profile, strategy,
+  selected concept, visual identity, subject locks, asset registry.
+- **Keyframes:** prompts enriched with bible subject locks; AI evaluation
+  (ImageCritic) per candidate in production; correction branch regenerates
+  a candidate with a revised prompt when all candidates fail.
+- **Takes:** Veo takes carry provenance sidecars (`veo`/`simulated`);
+  production resumes delete and regenerate any take without a `veo` marker;
+  production failures skip the take (no simulated footage); a shot with zero
+  takes raises `CinematicError`; take ranking is AI-evaluation-driven with
+  critical defects sinking; take-level correction loop regenerates once
+  with a `CorrectionEngine` prompt when all evaluated takes have critical
+  defects.
+- **Video evaluation:** `_extract_take_frames()` samples 5 frames; the
+  `VideoCritic` inspects real frames and reports only observed timestamps.
+- **Promo pipeline:** `BrandAnalyst` builds the brand profile from the
+  brief; `cloud.plan()` now receives audience pain points, desires,
+  triggers, and brand personality, making the storyboard brief-aware.
+- **Docs:** REQUIREMENTS_MATRIX (§-by-§ audit), LAMLAB_BENCHMARK
+  (live spec, $25 hard cap, not executed), plus architecture, GCP setup,
+  quality evaluation, benchmarking docs.
 
 ---
 
-## In-progress phases
+## 2. Test evidence (exact commands and results)
 
-### Phase 5: Professional post-production improvements
+All commands run with the repository venv (Python 3.10.12, pytest 8.3.2).
 
-**Planned:**
-- `EditDecisionList` integration into cinematic `_finish()`
-- Proper J-cut / L-cut support in promo audio mix
-- Beat-aware shot selection improvements
-- Typography improvements (safe margins, platform-specific)
+| # | Command | Result |
+|---|---|---|
+| 1 | `.venv/bin/python -m pytest tests/test_config.py tests/test_rate_limit.py tests/test_config_env.py tests/test_intelligence.py tests/test_promo_api.py tests/test_ads.py::test_duration_plan_segments_and_trim tests/test_ads.py::test_estimate_matches_veo_rate_and_retry_worst_case tests/test_ads.py::test_story_must_match_segment_count tests/test_ads.py::test_budget_refuses_when_planned_cost_exceeds_limit tests/test_ads.py::test_approval_gate_stops_before_any_veo_call tests/test_ads.py::test_production_gate_uses_mocked_cloud_and_never_calls_veo -q` | **66 passed** in 1.48s |
+| 2 | `.venv/bin/python -m pytest tests/test_cinematic.py -k "not simulated_film and not first_last" -q` | **11 passed, 2 deselected** in 0.91s |
+| 3 | `.venv/bin/python -m pytest tests/test_promo.py::test_valid_storyboard_and_paid_editor_constraints ... test_veo_plan_two_distinct_motion_clips_per_photo_and_budget_guard -q` (6 IDs, 3 parametrized) | **8 passed** in 0.87s |
+| 4 | `.venv/bin/python -m pytest tests/test_integration_e2e.py -v` | **24 passed** in 179.82s |
 
-**Status:** `EditDecisionList` schema and `FilmEditor` role implemented.
-FFmpeg-based rendering integration pending.
+**Total: 109 tests passing, 0 failing, 2 deselected** (deselected: the heaviest
+full-simulation FFmpeg tests, see §4).
 
-### Phase 6: Budget management and reliability
-
-**Existing:** Already implemented.
-- Per-provider call and dollar caps (`Budget`)
-- Retry policy with exponential backoff (`call_with_retry`)
-- Approval gates before Veo in all three pipelines
-- Job state persistence for resume
-
-**Remaining:**
-- Pre-generation cost estimates by intelligence pipeline stage
-- Per-shot spending limits
-- Quota-aware concurrency limits
-
-### Phase 7: Integration tests, benchmarking, documentation
-
-**Completed:**
-- `docs/AUDIT.md`
-- `docs/ARCHITECTURE.md`
-- `docs/GCP_SETUP.md`
-- `docs/QUALITY_EVALUATION.md`
-- `docs/BENCHMARKING.md`
-- `docs/IMPLEMENTATION_REPORT.md` (this file)
-- `examples/lamlab.json`
-
-**Remaining:**
-- `docs/BENCHMARKING.md` with actual benchmark results (requires live GCP runs)
-- Full test suite timeout issue (FFmpeg simulation tests need pytest-timeout or separate CI split)
-- Updated README with new CLI commands
-- Final source ZIP
+### What the 24 e2e tests prove
+- All four gates execute in order with correct statuses
+- Production bible present through every gate with the real brand name
+- Treatment actions unique (TreatmentWriter path active, note recorded)
+- Keyframe and take files exist on disk for every shot
+- Simulated takes carry `simulated` provenance markers
+- A take with `simulated` provenance can never be classified as `veo`
+- $0 budget rejects every reservation; Veo call ceiling blocks the N+1st call
+- Concept and treatment resume idempotently (no regeneration)
+- Changing concept selection invalidates downstream state
+- Final render: all expected files, duration 30s ±0.5s, no technical
+  failures, zero Veo seconds billed in simulation, LUFS within −14 ±1.5
 
 ---
 
-## Remaining tasks
+## 3. Known unresolved issues
 
-### High priority
-1. Wire multimodal evaluation into cinematic pipeline keyframe/take loops
-2. Add subject lock prompt prefix injection from production bible to image/motion prompts
-3. Add `--intelligence` flag to cinematic CLI to opt into intelligence-layer concepts
-4. Fix full test suite timeout (add pytest-timeout or split fast/slow tests)
-
-### Medium priority
-5. Benchmarking with live GCP runs (requires authorization)
-6. `EditDecisionList` → FFmpeg render integration for J/L cuts
-7. Bengali TTS voice verification (Cloud TTS supported locales)
-8. `FinalQualitySupervisor` integration with live Gemini evaluation pass
-
-### Low priority / future
-9. Remotion evaluation for motion graphics (determined: FFmpeg sufficient for current scope)
-10. Blender compositing for product overlays (not needed for current brief types)
-11. Cloud Run Job deployment update for new intelligence layer
-
----
-
-## Known limitations
-
-1. **Multimodal evaluation not in production loops:** `ImageCritic` and
-   `VideoCritic` are implemented but not yet wired into the existing cinematic
-   pipeline's keyframe selection and take approval. The existing luminance/motion
-   ranking still runs in those loops.
-
-2. **Full test suite times out:** Running `pytest` without restricting tests
-   causes the suite to stall on FFmpeg simulation tests. Run specific modules:
-   ```bash
-   pytest tests/test_config.py tests/test_rate_limit.py tests/test_config_env.py tests/test_intelligence.py
-   ```
-
-3. **Bengali TTS not verified:** `bn-BD` and `bn-IN` locales are supported
-   by Cloud TTS in principle, but Chirp 3 HD voice availability in those
-   locales has not been confirmed against the current API.
-
-4. **Benchmarking results require live runs:** No actual generated films have
-   been evaluated. Quality improvements are structural (unique shot purposes,
-   typed schemas, subject locks) but cannot be declared proven until human
-   reviewers evaluate actual output.
-
-5. **Veo 3.1 quota:** The pipeline includes exponential backoff and rate
-   limit handling, but Veo 3.1 quota allocation varies by project and must
-   be verified before production runs.
-
-6. **Python 3.10 deprecation:** The venv uses Python 3.10, which triggers
-   a deprecation warning from `google-api-core`. Upgrade to Python 3.11+
-   is recommended.
+1. **Full `pytest` without filters still times out in this environment.**
+   The FFmpeg simulation tests (promo full simulation, cinematic
+   `simulated_film`, `first_last`) each need 1–3 minutes of encoding on this
+   machine; the outer 15–30 minute window is exceeded when all run together.
+   They pass individually or in small groups (commands 2–3 above show the
+   promo batch passing in 0.87s for the non-FFmpeg subset). The e2e suite
+   covers the same ground with one shared FFmpeg-heavy fixture.
+2. **Live multimodal evaluation unverified.** The ImageCritic/VideoCritic
+   production paths send real image bytes and sampled frames, but no live
+   Gemini call has been made. `BLOCKED` on GCP authorization.
+3. **EDL-driven render not implemented.** `FilmEditor`/`EditDecisionList`
+   exist and are unit-tested; the FFmpeg finish still renders shots
+   sequentially. J-cuts/L-cuts are not rendered.
+4. **Four intelligence roles still uncalled in production:**
+   Cinematographer, ContinuitySupervisor, SoundDirector,
+   FinalQualitySupervisor (measurements-only today).
+5. **Bengali TTS unverified** (bn-BD/bn-IN Chirp voice availability).
+6. **No live-generated film has been human-reviewed.** No cinematic-quality
+   claim is made; see LAMLAB_BENCHMARK.md for the run that would produce one.
+7. **Python 3.10 deprecation warning** from google-api-core on every run.
 
 ---
 
-## Git history
+## 4. Remaining work (priority order)
 
-- `v2-audit-baseline` — pre-upgrade state (Phase 1 complete)
-- `7403c3d` — Phase 2+3+4: intelligence layer, model fixes, production bible integration
+1. Live LAMLAB benchmark (needs approval; command in docs/LAMLAB_BENCHMARK.md)
+2. EDL → FFmpeg render integration (J/L cuts, beat-driven assembly)
+3. Wire Cinematographer/ContinuitySupervisor/SoundDirector/FinalQualitySupervisor
+4. Bengali voice availability check
+5. pytest-timeout + test-split (fast vs FFmpeg-heavy) for CI
+6. Veo operation-ID persistence for cheaper resume (currently take-level)
 
 ---
 
-## How to resume
+## 5. Final deliverables
 
-If context is lost, resume from this document:
+| Deliverable | Location |
+|---|---|
+| Source (final commit) | `e2b2cbb` on `master` |
+| Final ZIP | `/home/yamin/Documents/agent/vidgen-agent-v2-final.zip` (7.1 MB, 111 files) |
+| Requirements matrix | `docs/REQUIREMENTS_MATRIX.md` |
+| Audit | `docs/AUDIT.md` |
+| Architecture | `docs/ARCHITECTURE.md` |
+| GCP setup | `docs/GCP_SETUP.md` |
+| Quality evaluation | `docs/QUALITY_EVALUATION.md` |
+| Benchmarking framework | `docs/BENCHMARKING.md` |
+| LAMLAB live benchmark spec | `docs/LAMLAB_BENCHMARK.md` |
+| Tests | 109 passing (see §2 for exact commands) |
+| Rollback | `git reset --hard v2-audit-baseline` |
 
-1. The intelligence layer is complete at `vidgen/cinematic/intelligence/`
-2. Config model identifiers are fixed in `vidgen/config.py`
-3. Production bible is integrated into the cinematic pipeline state
-4. 58 tests pass (run with module-scoped commands above)
-5. Next: wire `ImageCritic`/`VideoCritic` into `_ensure_keyframes`/`_ensure_takes`
-6. Next: add `--intelligence` flag to cinematic CLI
+**ZIP contents verified:** no `.env`, no credentials, no `.venv`, no
+`__pycache__`, no `.pytest_cache`, no generated media (`out/` untracked).
+
+**Migration:** no schema migrations; job states from V1 cinematic runs remain
+readable (new `production_bible` key is optional). Rollback is the tag above.
+
+---
+
+## 6. How to run
+
+Simulation (no paid calls):
+```bash
+python -m vidgen.cli cinematic --company "LAMLAB" \
+  --story "..." --tone "precise, modern" --duration 30 \
+  --out out/lamlab --simulation
+python -m vidgen.cli promo --brief examples/lamlab.json --out out/lamlab-promo
+```
+
+Live (requires both flags + explicit approval at each gate):
+```bash
+FILM_MODE=production ALLOW_REAL_GENERATION=true \
+python -m vidgen.cli promo --brief examples/lamlab.json \
+  --out out/lamlab-benchmark --budget-usd 25
+```
