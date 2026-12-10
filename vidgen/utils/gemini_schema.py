@@ -11,7 +11,7 @@ This module provides centralized response handling with validation and bounded r
 import copy
 import json
 import logging
-from typing import Any, TypeVar, Type
+from typing import Any, TypeVar, Type, Callable, Optional
 
 from pydantic import BaseModel, ValidationError
 
@@ -64,7 +64,7 @@ def inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
     return resolve_ref(schema)
 
 
-def simplify_schema_for_gemini(schema: dict[str, Any], *, json_mode_fallback: bool = False) -> dict[str, Any] | None:
+def simplify_schema_for_gemini(schema: dict[str, Any], *, json_mode_fallback: bool = False) -> Optional[dict[str, Any]]:
     """
     Prepare a Pydantic schema for Gemini structured output.
     
@@ -91,7 +91,7 @@ def simplify_schema_for_gemini(schema: dict[str, Any], *, json_mode_fallback: bo
     return schema
 
 
-def validate_gemini_schema(schema: dict[str, Any]) -> tuple[bool, str | None]:
+def validate_gemini_schema(schema: dict[str, Any]) -> tuple[bool, Optional[str]]:
     """
     Check if a schema is compatible with Gemini's structured output.
     
@@ -195,7 +195,7 @@ def repair_gemini_response(
     expected_model: Type[T],
     validation_error: ValidationError,
     max_creative_repairs: int = 0
-) -> dict[str, Any] | None:
+) -> Optional[dict[str, Any]]:
     """
     Attempt bounded repair of Gemini response based on validation errors.
     
@@ -369,7 +369,7 @@ def parse_gemini_response(
     expected_model: Type[T],
     *,
     allow_repair: bool = True,
-    gemini_retry_fn: callable | None = None
+    gemini_retry_fn: Optional[Callable] = None
 ) -> T:
     """
     Parse and validate Gemini JSON response with structural repair only.
