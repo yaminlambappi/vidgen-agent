@@ -82,8 +82,8 @@ class Cloud:
             "Voiceover is OFF (music + kinetic text mode). Leave voiceover empty on all shots, "
             "and set text_layer='headline' with punchy 1-6 word headlines (or 'none' on the end_card)."
         )
-        # Brand intelligence from the intelligence layer's BrandAnalyst, when
-        # available. This makes the storyboard brief-aware instead of generic.
+        
+        # Brand intelligence from the intelligence layer's BrandAnalyst, when available.
         brand_block = ""
         if brand_context:
             audience = brand_context.get("audience") or {}
@@ -99,6 +99,37 @@ class Cloud:
                     f"Brand personality: {adjectives}. "
                     "Write voiceover and headlines that speak to these pains and desires specifically. "
                 )
+        
+        # Creative concept guidance from CommercialCreativeDirector (temporarily disabled)
+        # concept_block = ""
+        # if creative_concept:
+        #     concept_block = (
+        #         f" CREATIVE CONCEPT (selected by Creative Director): "
+        #         f"Title: '{creative_concept.title}'. "
+        #         f"Strategy: {creative_concept.narrative_strategy}. "
+        #         f"Emotional core: {creative_concept.emotional_core}. "
+        #         f"Visual style: {creative_concept.visual_style}. "
+        #         f"Shot progression: {'; '.join(creative_concept.shots_summary[:8])}. "
+        #         "Build a storyboard that EXECUTES THIS CONCEPT, not a generic template. "
+        #     )
+        
+        # Visual development guidance from VisualDeveloper (temporarily disabled)
+        # visual_block = ""
+        # if visual_plan and hasattr(visual_plan, 'shots'):
+        #     shot_descriptions = []
+        #     for vp in visual_plan.shots[:8]:
+        #         shot_descriptions.append(
+        #             f"Shot {vp.shot_number} ({vp.beat}): {vp.subject}. "
+        #             f"Composition: {vp.composition}. Lighting: {vp.lighting}. "
+        #             f"Purpose: {vp.narrative_purpose}"
+        #         )
+        #     visual_block = (
+        #         " VISUAL DEVELOPMENT PLAN (from Visual Developer): "
+        #         "Use these SPECIFIC shot descriptions, not generic 'showcasing product' templates: "
+        #         + " | ".join(shot_descriptions) + ". "
+        #         "Each shot must have a DISTINCT subject as specified. "
+        #     )
+        
         instruction = (
             f"Create a fast-paced paid-editor {brief.duration}s ad storyboard with at least {min_cuts + 1} shots "
             f"(>= {min_cuts} cuts). Beats progress in order: hook, problem, solution, proof, cta. "

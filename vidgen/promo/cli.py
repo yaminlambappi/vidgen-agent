@@ -42,6 +42,13 @@ def main(argv: list[str]) -> int:
     override = {k: v for k, v in vars(args).items() if k not in skip and v is not None}
     if args.brand_colors:
         override["brand_colors"] = dict(zip(("primary", "secondary", "accent"), args.brand_colors))
+    # Resolve paths from JSON brief relative to brief file directory
+    for field in ("logo", "images", "clips"):
+        if field in data and not field in override:
+            values = [data[field]] if field == "logo" else data.get(field, [])
+            paths = [str((base_dir / v).resolve()) if not v.startswith(("gs://", "data:")) else v for v in values]
+            data[field] = paths[0] if field == "logo" else paths
+    # Resolve paths from CLI arguments relative to current directory
     for field in ("logo", "images", "clips"):
         if field not in override:
             continue

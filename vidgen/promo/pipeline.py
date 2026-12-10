@@ -82,14 +82,29 @@ def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root:
             return Storyboard.model_validate_json(dest.read_text()).for_brief(brief), "cache"
         except ValueError:
             log.warning("Cached storyboard failed validation")
+    
     if cloud:
         try:
-            plan = cloud.plan(brief, assets.images, assets.posters, brand_context=brand_context)
+            plan = cloud.plan(
+                brief, assets.images, assets.posters,
+                brand_context=brand_context,
+            )
             _json(dest, plan.model_dump())
             cache.save("storyboard.json", dest)
             return plan, "gemini"
         except Exception as exc:
-            log.warning("Gemini storyboard fallback: %s", type(exc).__name__)
+            # Log FULL exception details for debugging
+            log.error(f"Gemini storyboard failed: {exc}", exc_info=True)
+            
+            # In production mode, FAIL FAST (no silent fallback)
+            if settings.FILM_MODE == "production":
+                raise RuntimeError(
+                    f"Gemini storyboard generation failed in production mode: {exc}"
+                ) from exc
+            
+            # Simulation mode: allow fallback with warning
+            log.warning("Falling back to offline storyboard template")
+    
     return offline_plan(brief, bpm=bpm), "local"
 
 
@@ -544,7 +559,43 @@ def generate(
         cache = Cache(storage if real else None, cache_key)
         track = choose_music(brief.tone)
 
-        # Task 7: Build brand profile from brief using the intelligence layer.
+        # === PHASE 1: BRAND VALIDATION ===
+        # Validate brand assets BEFORE any paid generation
+        from vidgen.promo.brand_validator import BrandValidator, BrandValidationError
+        
+        validator = BrandValidator(strict=(settings.FILM_MODE == "production"))
+        
+        # For filename validation, use original paths from brief (before normalization)
+        # Normalized paths are always logo.png, image-N.jpg, clip-N.mp4
+        original_logo_path = Path(brief.logo).name if brief.logo else None
+        
+        validation = validator.validate(
+            company_name=brief.business_name,
+            logo_path=assets.logo if assets.logo else None,
+            original_logo_filename=original_logo_path,
+            image_paths=list(assets.images),
+            video_paths=list(assets.clips),
+            cta_url=brief.cta_url if hasattr(brief, 'cta_url') else None,
+            production_mode=(settings.FILM_MODE == "production"),
+        )
+        
+        if not validation.passed:
+            if settings.FILM_MODE == "production":
+                log.error(f"Brand validation failed: {validation.failures}")
+                raise BrandValidationError(validation)
+            else:
+                # Simulation mode: log warnings but continue
+                for warning in validation.warnings:
+                    notes.append(f"[Brand Validation] {warning}")
+                for failure in validation.failures:
+                    notes.append(f"[Brand Validation WOULD BLOCK] {failure}")
+        else:
+            if validation.warnings:
+                for warning in validation.warnings:
+                    notes.append(f"[Brand Validation] {warning}")
+
+        # === PHASE 2: BRAND INTELLIGENCE ===
+        # Build brand profile from brief using the intelligence layer.
         # This enriches planning and is stored in plan.json for transparency.
         brand_profile_data: dict = {}
         try:
@@ -562,9 +613,67 @@ def generate(
             brand_profile_data = BrandAnalyst()(brief_dict).model_dump()
         except Exception as exc:
             notes.append(f"BrandAnalyst unavailable ({type(exc).__name__})")
+        
+        # === PHASE 3: CREATIVE DIRECTION ===
+        # Generate multiple commercial concepts and select the strongest
+        from vidgen.promo.creative_intel import CommercialCreativeDirector, VisualDeveloper
+        from vidgen.cinematic.intelligence.models import BrandProfile, CommercialConcept, VisualDevelopment
+        
+        selected_concept: CommercialConcept | None = None
+        visual_plan: VisualDevelopment | None = None
+        
+        # TEMPORARY: Skip creative intelligence due to 400 INVALID_ARGUMENT errors
+        # TODO: Debug and re-enable after resolving Gemini API issues
+        log.warning("Creative intelligence temporarily disabled - using fallback planning")
+        notes.append("Creative intelligence temporarily disabled")
+        
+        # try:
+        #     creative_director = CommercialCreativeDirector(
+        #         cloud.client if cloud else None,
+        #         budget
+        #     )
+        #     
+        #     brand_profile = BrandProfile.model_validate(brand_profile_data) if brand_profile_data else None
+        #     
+        #     if brand_profile:
+        #         concept_set = creative_director(
+        #             brief=brief_dict,
+        #             brand_profile=brand_profile,
+        #             duration=brief.duration,
+        #             voice_enabled=brief.uses_voiceover,
+        #             num_concepts=3,
+        #         )
+        #         
+        #         selected_concept = concept_set.selected_concept
+        #         notes.append(f"Creative Director selected: '{selected_concept.title}' (score: {concept_set.selected_score.total_score}/70)")
+        #         
+        #         # Generate visual development plan for selected concept
+        #         visual_developer = VisualDeveloper(
+        #             cloud.client if cloud else None,
+        #             budget
+        #         )
+        #         
+        #         visual_plan = visual_developer(
+        #             concept=selected_concept,
+        #             brand_profile=brand_profile,
+        #             duration=brief.duration,
+        #             storyboard=None,  # Will be created next
+        #         )
+        #         
+        #         notes.append(f"Visual Developer created {len(visual_plan.shots)} unique shot prompts")
+        #     else:
+        #         notes.append("Skipping Creative Director (no brand profile)")
+        # except Exception as exc:
+        #     log.warning(f"Creative intelligence failed: {exc}", exc_info=True)
+        #     notes.append(f"Creative intelligence unavailable ({type(exc).__name__})")
+        #     selected_concept = None
+        #     visual_plan = None
 
-        plan, plan_source = _plan(brief, assets, cache, cloud, root, bpm=track["bpm"],
-                                  brand_context=brand_profile_data or None)
+        # === PHASE 4: STORYBOARD GENERATION ===
+        plan, plan_source = _plan(
+            brief, assets, cache, cloud, root, bpm=track["bpm"],
+            brand_context=brand_profile_data or None,
+        )
         plan_key = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()[:24]
         cache = Cache(cache.storage, f"{cache_key}/{plan_key}")
 
@@ -579,6 +688,49 @@ def generate(
 
         # Always generate keyframes (contact_sheet.jpg) + low-res animatic BEFORE any Veo call.
         pictures, records = _initial_pictures(plan, brief, assets, root)
+        
+        # === PHASE 5: IMAGEN KEYFRAME GENERATION ===
+        # Generate unique keyframes for each shot using VisualDeveloper prompts
+        # This replaces placeholder/repeated client images with narrative-specific scenes
+        if cloud and visual_plan and hasattr(visual_plan, 'shots'):
+            imagen_generated = 0
+            for i, shot in enumerate(plan.shots, 1):
+                # Only generate for image_to_video and ken_burns shots (not end_card or client_video)
+                if shot.source in ("image_to_video", "ken_burns_accent") and i <= len(visual_plan.shots):
+                    visual_prompt = visual_plan.shots[i - 1]
+                    keyframe_path = root / f"keyframe_shot_{i}.jpg"
+                    
+                    try:
+                        # Use VisualDeveloper's full_prompt for Imagen generation
+                        cloud.keyframe(
+                            shot=shot,
+                            brief=brief,
+                            dest=keyframe_path,
+                            aspect=brief.aspect_ratios[0],
+                            index=i,
+                            notes=visual_prompt.full_prompt,  # Shot-specific visual description
+                        )
+                        
+                        if keyframe_path.exists():
+                            # Replace placeholder/client image with generated keyframe
+                            pictures[i] = compositor.Picture(
+                                keyframe_path,
+                                "image_to_video",
+                                crop_variant=shot.crop_variant
+                            )
+                            records[i].selected = "imagen_generated"
+                            records[i].notes.append(f"Imagen keyframe generated: {visual_prompt.subject}")
+                            imagen_generated += 1
+                            log.info(f"Generated keyframe {i}: {visual_prompt.subject}")
+                    
+                    except Exception as exc:
+                        log.warning(f"Imagen keyframe {i} generation failed: {exc}")
+                        records[i].notes.append(f"Imagen generation failed ({type(exc).__name__}), using client asset")
+                        # Keep original picture from _initial_pictures
+            
+            if imagen_generated > 0:
+                notes.append(f"Generated {imagen_generated} unique Imagen keyframes")
+        
         _sheet(pictures, root, plan.shots)
         compositor.render_animatic(
             plan, pictures, windows, master_mix, brief, assets,
@@ -586,7 +738,20 @@ def generate(
         )
 
         # Compute Veo budget preview so the user sees exact Veo spend before approval.
-        veo_targets, veo_reuse, veo_motions = _select_veo_targets(plan, effective_veo_cap)
+        # Calculate effective max clips from REMAINING DOLLAR BUDGET, not hardcoded count
+        spent_so_far = float(budget.total)
+        remaining_budget_usd = float(budget.limit) - spent_so_far
+        veo_rate = float(settings.PROMO_VEO_USD_PER_SECOND)
+        max_clips_by_budget = int(remaining_budget_usd / (4 * veo_rate)) if veo_rate > 0 else 0
+        effective_veo_cap_dynamic = min(effective_veo_cap, max_clips_by_budget)
+        
+        if effective_veo_cap_dynamic < effective_veo_cap:
+            notes.append(
+                f"Veo clips limited by remaining budget: {effective_veo_cap_dynamic} clips "
+                f"(${remaining_budget_usd:.2f} remaining / ${4 * veo_rate:.2f} per 4s clip)"
+            )
+        
+        veo_targets, veo_reuse, veo_motions = _select_veo_targets(plan, effective_veo_cap_dynamic)
         distinct_photos = sorted({s.asset_index for s in plan.shots if s.source in ("image_to_video", "ken_burns_accent") and s.asset_index is not None})
         veo_rate = float(settings.PROMO_VEO_USD_PER_SECOND)
         veo_clips_schedule = [
@@ -753,6 +918,47 @@ def generate(
         )
         _json(root / "quality_report.json", quality_report)
 
+        # === PHASE 6: COMMERCIAL QUALITY EVALUATION ===
+        # Evaluate complete commercial for commercial viability (not just technical quality)
+        from vidgen.promo.commercial_critic import CommercialCritic, CommercialQualityError
+        
+        commercial_evaluation = None
+        if cloud and selected_concept and visual_plan and brand_profile:
+            try:
+                commercial_critic = CommercialCritic(cloud.client, budget)
+                commercial_evaluation = commercial_critic(
+                    video_path=primary_video,
+                    brief=brief_dict,
+                    brand_profile=brand_profile,
+                    concept=selected_concept,
+                    visual_plan=visual_plan,
+                    keyframes=None,  # Could pass generated keyframes if saved
+                )
+                
+                _json(root / "commercial_evaluation.json", {
+                    "passed": commercial_evaluation.passed,
+                    "score": commercial_evaluation.score,
+                    "dimensions": commercial_evaluation.dimensions,
+                    "failures": commercial_evaluation.failures,
+                    "warnings": commercial_evaluation.warnings,
+                    "recommendations": commercial_evaluation.recommendations,
+                    "rationale": commercial_evaluation.rationale,
+                })
+                
+                notes.append(f"Commercial Critic score: {commercial_evaluation.score}/100")
+                
+                # Log critical failures
+                if not commercial_evaluation.passed:
+                    for failure in commercial_evaluation.failures:
+                        log.error(f"Commercial quality failure: {failure}")
+                        notes.append(f"[CRITICAL] {failure}")
+            
+            except Exception as exc:
+                log.warning(f"Commercial Critic evaluation failed: {exc}")
+                notes.append(f"Commercial Critic unavailable ({type(exc).__name__})")
+        else:
+            notes.append("Commercial Critic skipped (missing creative intelligence)")
+
         run(base("-ss", "0.50", "-i", str(primary_video), "-frames:v", "1",
                  "-vf", "scale=900:-2", "-threads", "1", str(root / "thumbnail.jpg")))
         _json(root / "cost_report.json", budget.report())
@@ -762,6 +968,11 @@ def generate(
             "thumbnail.jpg", "animatic.mp4", "captions.srt", "contact_sheet.jpg",
             "plan.json", "cost_report.json", "quality_report.json", "qa_report.md",
         ]
+        
+        # Add commercial evaluation to deliverables if it exists
+        if commercial_evaluation:
+            filenames.append("commercial_evaluation.json")
+        
         uploaded = {}
         if publish_prefix and storage:
             for name in filenames:
@@ -773,7 +984,17 @@ def generate(
         for name in filenames:
             _copy_to_out(root / name, out / name)
 
-        # Enforce the quality bar: FAIL the job if any gate failed (after saving quality_report.json).
+        # Enforce commercial quality FIRST (brand accuracy is critical)
+        if commercial_evaluation and not commercial_evaluation.passed:
+            # Check if any failures are CRITICAL brand errors
+            critical_brand_errors = [f for f in commercial_evaluation.failures if '[CRITICAL]' in f]
+            if critical_brand_errors:
+                raise CommercialQualityError(commercial_evaluation)
+            else:
+                # Non-critical failures: log but don't block (let technical QA decide)
+                log.warning(f"Commercial quality issues detected (score: {commercial_evaluation.score}/100)")
+
+        # Enforce the quality bar: FAIL the job if any technical gate failed
         if not quality_report["passed"]:
             raise QualityBarError("Quality bar failed: " + "; ".join(quality_report["failures"]))
 

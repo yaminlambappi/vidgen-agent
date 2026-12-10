@@ -1,40 +1,37 @@
 {
-  "business_name": "LAMLAB",
-  "product_or_service": "AI-powered laboratory automation and data intelligence platform",
-  "offer": "Free 30-day pilot with full data export and dedicated onboarding support",
-  "target_audience": "Research scientists and lab directors at pharmaceutical and biotech companies",
-  "tone": "Precise, confident, modern",
-  "cta_text": "Start your free pilot",
-  "cta_url": "https://lamlab.example",
+  "business_name": "LamLab",
+  "product_or_service": "Custom software, web applications, APIs, and applied AI solutions",
+  "offer": "Strategic consultation to transform your operations with engineered intelligence",
+  "target_audience": "Business owners, founders, and technology leaders seeking competitive advantage through AI",
+  "tone": "Sophisticated, innovative, precise",
+  "cta_text": "Engineer your advantage",
+  "cta_url": "https://lamlab.me",
   "brand_colors": {
-    "primary": "#0a1628",
-    "secondary": "#1a4a8a",
-    "accent": "#00d4ff"
+    "primary": "#24281c",
+    "secondary": "#2d2d2d",
+    "accent": "#00ff88"
   },
-  "logo": "media/saas-logo.png",
+  "logo": "media/lamlab-logo.png",
   "images": [
     "media/saas-1.jpg",
     "media/saas-2.jpg",
     "media/saas-3.jpg",
     "media/saas-4.jpg"
   ],
-  "duration": 30,
+  "duration": 15,
   "aspect_ratios": [
-    "16:9",
-    "9:16"
+    "16:9"
   ],
   "language": "en-US",
   "voiceover_lines": [
-    "Every hour of manual data work is an hour not spent discovering.",
-    "LAMLAB connects your instruments, automates your workflows, and surfaces the patterns that matter.",
-    "Teams at leading research institutions have cut data processing time by half.",
-    "Start your free 30-day pilot today."
+    "Every competitor has access to AI.",
+    "Only engineering turns access into advantage.",
+    "LamLab: Intelligence, Engineered."
   ],
   "headlines": [
-    "Data slows discovery",
-    "Automate your lab",
-    "Instruments. Unified.",
-    "Half the time. All the insight.",
-    "Start your free pilot"
+    "Intelligence, Engineered.",
+    "AI. Architected.",
+    "Your Competitive Edge.",
+    "LamLab"
   ]
 }

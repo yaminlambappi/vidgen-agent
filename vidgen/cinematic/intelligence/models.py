@@ -599,3 +599,121 @@ class EditDecisionList(BaseModel):
         if not self.decisions:
             return 0.0
         return max(d.timeline_out_sec for d in self.decisions)
+
+
+# ============================================================================
+# COMMERCIAL CREATIVE DIRECTION
+# Models for autonomous commercial concept generation and selection
+# ============================================================================
+
+class CommercialConcept(BaseModel):
+    """A complete creative concept for a commercial advertisement.
+    
+    Unlike cinematic concepts (which are exploratory and abstract), commercial
+    concepts must be immediately producible with specific visual execution plans.
+    """
+    model_config = ConfigDict(extra="forbid")
+    
+    title: str = Field(description="Concept title (3-6 words)", max_length=50)
+    logline: str = Field(description="One-sentence concept summary", max_length=160)
+    narrative_strategy: str = Field(
+        description="How the story unfolds (problem/solution, before/after, testimonial, demo, lifestyle, etc.)",
+        max_length=180
+    )
+    emotional_core: str = Field(
+        description="Primary emotion to evoke (aspiration, confidence, relief, joy, urgency, trust, etc.)",
+        max_length=80
+    )
+    visual_style: str = Field(
+        description="Overall visual aesthetic (cinematic realism, stylized motion graphics, documentary, etc.)",
+        max_length=180
+    )
+    shots_summary: list[str] = Field(
+        description="Brief description of each shot's CONTENT (not camera motion)",
+        min_length=6,
+        max_length=12
+    )
+    brand_fit_rationale: str = Field(
+        description="Why this concept is authentic to the brand personality and audience",
+        max_length=320
+    )
+    differentiation: str = Field(
+        description="What makes this concept original (not generic template)",
+        max_length=250
+    )
+    production_notes: str = Field(
+        description="Key visual/sound requirements to execute this concept",
+        max_length=320
+    )
+
+
+class CommercialConceptScore(BaseModel):
+    """Evaluation scores for a commercial concept."""
+    model_config = ConfigDict(extra="forbid")
+    
+    originality: int = Field(ge=1, le=10, description="Creative freshness, not generic template")
+    audience_relevance: int = Field(ge=1, le=10, description="Speaks to target audience pain points and desires")
+    emotional_impact: int = Field(ge=1, le=10, description="Evokes strong, appropriate emotion")
+    storytelling_clarity: int = Field(ge=1, le=10, description="Narrative is clear and compelling")
+    brand_authenticity: int = Field(ge=1, le=10, description="True to brand personality, not forced")
+    production_feasibility: int = Field(ge=1, le=10, description="Can be executed with available assets/models")
+    commercial_appeal: int = Field(ge=1, le=10, description="Would work as a real paid advertisement")
+    total_score: int = Field(ge=7, le=70, description="Sum of all dimension scores")
+    rationale: str = Field(description="Why this concept scored as it did", max_length=500)
+
+
+class CommercialConceptSet(BaseModel):
+    """Multiple commercial concepts with autonomous selection."""
+    model_config = ConfigDict(extra="forbid")
+    
+    concepts: list[CommercialConcept] = Field(min_length=3, max_length=5)
+    scores: list[CommercialConceptScore]
+    selected_index: int = Field(ge=0, description="0-based index of the selected concept")
+    selection_rationale: str = Field(
+        description="Why this concept was chosen over the alternatives",
+        max_length=600
+    )
+    
+    @property
+    def selected_concept(self) -> CommercialConcept:
+        return self.concepts[self.selected_index]
+    
+    @property
+    def selected_score(self) -> CommercialConceptScore:
+        return self.scores[self.selected_index]
+
+
+class VisualPrompt(BaseModel):
+    """Detailed visual description for Imagen keyframe generation.
+    
+    This is NOT a camera motion description. It's a scene description
+    with specific subjects, composition, lighting, and mood.
+    """
+    model_config = ConfigDict(extra="forbid")
+    
+    shot_number: int = Field(ge=1, le=24)
+    beat: str = Field(description="Narrative beat (hook, problem, solution, proof, cta)")
+    subject: str = Field(description="Primary subject of the shot (person, object, environment)", max_length=80)
+    composition: str = Field(description="Framing and layout (close-up, medium, wide, overhead, etc.)", max_length=80)
+    lighting: str = Field(description="Lighting design (natural daylight, dramatic side light, neon accent, etc.)", max_length=100)
+    color_palette: str = Field(description="Dominant colors and mood", max_length=80)
+    mood: str = Field(description="Emotional tone of the shot", max_length=50)
+    narrative_purpose: str = Field(description="Why this shot exists in the story", max_length=120)
+    full_prompt: str = Field(description="Complete Imagen prompt (commercial photography style)", max_length=450)
+
+
+class VisualDevelopment(BaseModel):
+    """Complete visual development plan for a commercial.
+    
+    Contains shot-by-shot visual prompts for Imagen generation,
+    ensuring narrative progression and visual consistency.
+    """
+    model_config = ConfigDict(extra="forbid")
+    
+    concept_title: str
+    visual_style: str
+    color_palette: str = Field(description="Consistent palette across all shots")
+    lighting_direction: str = Field(description="Overall lighting philosophy")
+    visual_progression: str = Field(description="How visuals evolve through the narrative", max_length=200)
+    shots: list[VisualPrompt] = Field(min_length=6, max_length=24)
+    consistency_notes: str = Field(description="How visual consistency is maintained", max_length=200)
