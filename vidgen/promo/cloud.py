@@ -12,6 +12,7 @@ from google.genai import types
 from vidgen.config import settings
 from vidgen.providers.video import VeoVideoGenerator
 from vidgen.utils.retry import call_with_retry
+from vidgen.utils.gemini_schema import parse_gemini_response
 
 from .budget import Budget
 from .brief import Brief
@@ -48,18 +49,27 @@ class Cloud:
         )
 
     def _json(self, parts, schema: type, operation: str) -> dict:
+        # Use JSON-mode without strict schema (Gemini schema validation bug)
+        # Add explicit JSON structure description to prompt
         response = call_with_retry(
             lambda: self.client.models.generate_content(
                 model=settings.PROMO_GEMINI_MODEL, contents=parts,
                 config=types.GenerateContentConfig(
-                    response_mime_type="application/json", response_json_schema=schema.model_json_schema(),
+                    response_mime_type="application/json",
                     max_output_tokens=6144, temperature=0.3,
                 ),
             ),
             "gemini", settings.PROMO_GEMINI_MODEL, operation, max_attempts=2,
             before_attempt=lambda: self.budget.reserve("gemini", operation),
         )
-        return json.loads(response.text or "")
+        
+        # Parse and validate with repair
+        return parse_gemini_response(
+            response.text,
+            schema,
+            allow_repair=True,
+            max_repair_attempts=2
+        ).model_dump()
 
     @staticmethod
     def _picture(path: Path):
@@ -71,7 +81,9 @@ class Cloud:
         return types.Part.from_bytes(data=buffer.getvalue(), mime_type="image/jpeg")
 
     def plan(self, brief: Brief, images: tuple[Path, ...], posters: tuple[Path, ...],
-             brand_context: dict | None = None) -> Storyboard:
+             brand_context: dict | None = None,
+             creative_concept: Any | None = None,
+             visual_plan: Any | None = None) -> Storyboard:
         facts = brief.model_dump(exclude={"logo", "images", "clips"})
         min_cuts = 12 if brief.duration == 30 else 6
         voice_rule = (
@@ -100,35 +112,35 @@ class Cloud:
                     "Write voiceover and headlines that speak to these pains and desires specifically. "
                 )
         
-        # Creative concept guidance from CommercialCreativeDirector (temporarily disabled)
-        # concept_block = ""
-        # if creative_concept:
-        #     concept_block = (
-        #         f" CREATIVE CONCEPT (selected by Creative Director): "
-        #         f"Title: '{creative_concept.title}'. "
-        #         f"Strategy: {creative_concept.narrative_strategy}. "
-        #         f"Emotional core: {creative_concept.emotional_core}. "
-        #         f"Visual style: {creative_concept.visual_style}. "
-        #         f"Shot progression: {'; '.join(creative_concept.shots_summary[:8])}. "
-        #         "Build a storyboard that EXECUTES THIS CONCEPT, not a generic template. "
-        #     )
+        # Creative concept guidance from CommercialCreativeDirector
+        concept_block = ""
+        if creative_concept:
+            concept_block = (
+                f" CREATIVE CONCEPT (selected by Creative Director): "
+                f"Title: '{creative_concept.title}'. "
+                f"Strategy: {creative_concept.narrative_strategy}. "
+                f"Emotional core: {creative_concept.emotional_core}. "
+                f"Visual style: {creative_concept.visual_style}. "
+                f"Shot progression: {'; '.join(creative_concept.shots_summary[:8])}. "
+                "Build a storyboard that EXECUTES THIS CONCEPT, not a generic template. "
+            )
         
-        # Visual development guidance from VisualDeveloper (temporarily disabled)
-        # visual_block = ""
-        # if visual_plan and hasattr(visual_plan, 'shots'):
-        #     shot_descriptions = []
-        #     for vp in visual_plan.shots[:8]:
-        #         shot_descriptions.append(
-        #             f"Shot {vp.shot_number} ({vp.beat}): {vp.subject}. "
-        #             f"Composition: {vp.composition}. Lighting: {vp.lighting}. "
-        #             f"Purpose: {vp.narrative_purpose}"
-        #         )
-        #     visual_block = (
-        #         " VISUAL DEVELOPMENT PLAN (from Visual Developer): "
-        #         "Use these SPECIFIC shot descriptions, not generic 'showcasing product' templates: "
-        #         + " | ".join(shot_descriptions) + ". "
-        #         "Each shot must have a DISTINCT subject as specified. "
-        #     )
+        # Visual development guidance from VisualDeveloper
+        visual_block = ""
+        if visual_plan and hasattr(visual_plan, 'shots'):
+            shot_descriptions = []
+            for vp in visual_plan.shots[:8]:
+                shot_descriptions.append(
+                    f"Shot {vp.shot_number} ({vp.beat}): {vp.subject}. "
+                    f"Composition: {vp.composition}. Lighting: {vp.lighting}. "
+                    f"Purpose: {vp.narrative_purpose}"
+                )
+            visual_block = (
+                " VISUAL DEVELOPMENT PLAN (from Visual Developer): "
+                "Use these SPECIFIC shot descriptions, not generic 'showcasing product' templates: "
+                + " | ".join(shot_descriptions) + ". "
+                "Each shot must have a DISTINCT subject as specified. "
+            )
         
         instruction = (
             f"Create a fast-paced paid-editor {brief.duration}s ad storyboard with at least {min_cuts + 1} shots "
@@ -141,8 +153,13 @@ class Cloud:
             "Assign cut SFX (sfx: whoosh, hit, riser, none) on key transitions and the drop. "
             f"{voice_rule} "
             f"{brand_block} "
+            f"{concept_block} "
+            f"{visual_block} "
             "Never start the hook with the brand name. Never invent testimonials, metrics, or discounts. "
-            "Brief data: " + json.dumps(facts, ensure_ascii=False)
+            "\n\nReturn JSON object with field 'shots' containing array of shot objects. Each shot has fields: "
+            "beat, duration, source, asset_index, motion, edit_technique, crop_variant, headline, voiceover, "
+            "visual, text_layer, sfx. "
+            "\nBrief data: " + json.dumps(facts, ensure_ascii=False)
         )
         parts = [instruction]
         for label, batch in (("photo", images), ("clip", posters)):

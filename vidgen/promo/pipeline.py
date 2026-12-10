@@ -75,7 +75,9 @@ def _cache_key(brief: Brief, assets: Assets) -> str:
 
 
 def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root: Path, bpm: float,
-          brand_context: dict | None = None):
+          brand_context: dict | None = None,
+          creative_concept: Any | None = None,
+          visual_plan: Any | None = None):
     dest = root / "storyboard-cache.json"
     if cache.fetch("storyboard.json", dest):
         try:
@@ -88,6 +90,8 @@ def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root:
             plan = cloud.plan(
                 brief, assets.images, assets.posters,
                 brand_context=brand_context,
+                creative_concept=creative_concept,
+                visual_plan=visual_plan,
             )
             _json(dest, plan.model_dump())
             cache.save("storyboard.json", dest)
@@ -622,57 +626,54 @@ def generate(
         selected_concept: CommercialConcept | None = None
         visual_plan: VisualDevelopment | None = None
         
-        # TEMPORARY: Skip creative intelligence due to 400 INVALID_ARGUMENT errors
-        # TODO: Debug and re-enable after resolving Gemini API issues
-        log.warning("Creative intelligence temporarily disabled - using fallback planning")
-        notes.append("Creative intelligence temporarily disabled")
-        
-        # try:
-        #     creative_director = CommercialCreativeDirector(
-        #         cloud.client if cloud else None,
-        #         budget
-        #     )
-        #     
-        #     brand_profile = BrandProfile.model_validate(brand_profile_data) if brand_profile_data else None
-        #     
-        #     if brand_profile:
-        #         concept_set = creative_director(
-        #             brief=brief_dict,
-        #             brand_profile=brand_profile,
-        #             duration=brief.duration,
-        #             voice_enabled=brief.uses_voiceover,
-        #             num_concepts=3,
-        #         )
-        #         
-        #         selected_concept = concept_set.selected_concept
-        #         notes.append(f"Creative Director selected: '{selected_concept.title}' (score: {concept_set.selected_score.total_score}/70)")
-        #         
-        #         # Generate visual development plan for selected concept
-        #         visual_developer = VisualDeveloper(
-        #             cloud.client if cloud else None,
-        #             budget
-        #         )
-        #         
-        #         visual_plan = visual_developer(
-        #             concept=selected_concept,
-        #             brand_profile=brand_profile,
-        #             duration=brief.duration,
-        #             storyboard=None,  # Will be created next
-        #         )
-        #         
-        #         notes.append(f"Visual Developer created {len(visual_plan.shots)} unique shot prompts")
-        #     else:
-        #         notes.append("Skipping Creative Director (no brand profile)")
-        # except Exception as exc:
-        #     log.warning(f"Creative intelligence failed: {exc}", exc_info=True)
-        #     notes.append(f"Creative intelligence unavailable ({type(exc).__name__})")
-        #     selected_concept = None
-        #     visual_plan = None
+        try:
+            creative_director = CommercialCreativeDirector(
+                cloud.client if cloud else None,
+                budget
+            )
+            
+            brand_profile = BrandProfile.model_validate(brand_profile_data) if brand_profile_data else None
+            
+            if brand_profile:
+                concept_set = creative_director(
+                    brief=brief_dict,
+                    brand_profile=brand_profile,
+                    duration=brief.duration,
+                    voice_enabled=brief.uses_voiceover,
+                    num_concepts=3,
+                )
+                
+                selected_concept = concept_set.selected_concept
+                notes.append(f"Creative Director selected: '{selected_concept.title}' (score: {concept_set.selected_score.total_score}/70)")
+                
+                # Generate visual development plan for selected concept
+                visual_developer = VisualDeveloper(
+                    cloud.client if cloud else None,
+                    budget
+                )
+                
+                visual_plan = visual_developer(
+                    concept=selected_concept,
+                    brand_profile=brand_profile,
+                    duration=brief.duration,
+                    storyboard=None,  # Will be created next
+                )
+                
+                notes.append(f"Visual Developer created {len(visual_plan.shots)} unique shot prompts")
+            else:
+                notes.append("Skipping Creative Director (no brand profile)")
+        except Exception as exc:
+            log.warning(f"Creative intelligence failed: {exc}", exc_info=True)
+            notes.append(f"Creative intelligence unavailable ({type(exc).__name__})")
+            selected_concept = None
+            visual_plan = None
 
         # === PHASE 4: STORYBOARD GENERATION ===
         plan, plan_source = _plan(
             brief, assets, cache, cloud, root, bpm=track["bpm"],
             brand_context=brand_profile_data or None,
+            creative_concept=selected_concept,
+            visual_plan=visual_plan,
         )
         plan_key = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()[:24]
         cache = Cache(cache.storage, f"{cache_key}/{plan_key}")

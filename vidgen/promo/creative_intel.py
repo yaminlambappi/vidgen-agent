@@ -24,6 +24,7 @@ from vidgen.cinematic.intelligence.models import (
 )
 from vidgen.config import settings
 from vidgen.utils.retry import call_with_retry
+from vidgen.utils.gemini_schema import simplify_schema_for_gemini, parse_gemini_response
 
 log = logging.getLogger(__name__)
 
@@ -138,13 +139,18 @@ Return JSON matching CommercialConceptSet schema:
         
         try:
             self.budget.reserve("gemini", "commercial_creative_director")
+            
+            # Use Gemini-compatible schema (inline $ref)
+            # CommercialConceptSet works reliably with structured output
+            schema = simplify_schema_for_gemini(CommercialConceptSet.model_json_schema())
+            
             response = call_with_retry(
                 lambda: self.client.models.generate_content(
                     model=settings.PROMO_GEMINI_MODEL,
                     contents=instruction,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_json_schema=CommercialConceptSet.model_json_schema(),
+                        response_json_schema=schema,
                         max_output_tokens=8192,
                         temperature=0.8,  # Higher temp for creative generation
                     ),
@@ -155,8 +161,13 @@ Return JSON matching CommercialConceptSet schema:
                 max_attempts=2,
             )
             
-            data = json.loads(response.text or "{}")
-            concept_set = CommercialConceptSet.model_validate(data)
+            # Parse and validate response with repair if needed
+            concept_set = parse_gemini_response(
+                response.text,
+                CommercialConceptSet,
+                allow_repair=True,
+                max_repair_attempts=2
+            )
             
             # Validate concept count matches request
             if len(concept_set.concepts) != num_concepts:
@@ -400,13 +411,36 @@ Return JSON matching VisualDevelopment schema.
         
         try:
             self.budget.reserve("gemini", "visual_developer")
+            
+            # Describe expected JSON structure explicitly (Gemini schema bug workaround)
+            json_structure = """
+Return JSON object with these fields:
+{
+  "concept_title": string,
+  "visual_style": string,
+  "color_palette": string,
+  "lighting_direction": string,
+  "visual_progression": string (max 200 chars),
+  "shots": array of shot objects with fields:
+    - shot_number: integer 1-24
+    - beat: string (hook/problem/solution/proof/cta)
+    - subject: string (max 80 chars)
+    - composition: string (max 80 chars)
+    - lighting: string (max 100 chars)
+    - color_palette: string (max 80 chars)
+    - mood: string (max 50 chars)
+    - narrative_purpose: string (max 120 chars)
+    - full_prompt: string (max 450 chars, commercial photography prompt for Imagen)
+  "consistency_notes": string (max 200 chars)
+}
+"""
+            
             response = call_with_retry(
                 lambda: self.client.models.generate_content(
                     model=settings.PROMO_GEMINI_MODEL,
-                    contents=instruction,
+                    contents=instruction + "\n\n" + json_structure,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
-                        response_json_schema=VisualDevelopment.model_json_schema(),
                         max_output_tokens=8192,
                         temperature=0.6,
                     ),
@@ -417,8 +451,13 @@ Return JSON matching VisualDevelopment schema.
                 max_attempts=2,
             )
             
-            data = json.loads(response.text or "{}")
-            visual_dev = VisualDevelopment.model_validate(data)
+            # Parse and validate response with repair if needed
+            visual_dev = parse_gemini_response(
+                response.text,
+                VisualDevelopment,
+                allow_repair=True,
+                max_repair_attempts=2
+            )
             
             # Validate shot count
             if len(visual_dev.shots) != shot_count:
