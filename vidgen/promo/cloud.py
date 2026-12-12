@@ -8,6 +8,7 @@ from pathlib import Path
 from PIL import Image
 from google import genai
 from google.genai import types
+from pydantic import ValidationError
 
 from vidgen.config import settings
 from vidgen.providers.video import VeoVideoGenerator
@@ -51,7 +52,7 @@ class Cloud:
     def _json(self, parts, schema: type, operation: str) -> dict:
         # Use JSON-mode without strict schema (Gemini schema validation bug)
         # Add explicit JSON structure description to prompt
-        # Retry on malformed JSON (not just API errors)
+        # Retry on malformed JSON or validation errors
         max_generation_attempts = 3
         last_error = None
         
@@ -70,11 +71,14 @@ class Cloud:
                 )
                 
                 # Parse and validate with structural repair only
-                return parse_gemini_response(
+                result = parse_gemini_response(
                     response.text,
                     schema,
                     allow_repair=True
-                ).model_dump()
+                )
+                
+                # Success - return the validated model
+                return result.model_dump()
                 
             except json.JSONDecodeError as exc:
                 last_error = exc
@@ -82,6 +86,17 @@ class Cloud:
                     import logging
                     log = logging.getLogger(__name__)
                     log.warning(f"Gemini returned malformed JSON (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
+                    continue
+                else:
+                    raise
+            except ValidationError as exc:
+                # Validation failed even after repair - this is a semantic error
+                last_error = exc
+                if attempt < max_generation_attempts - 1:
+                    import logging
+                    log = logging.getLogger(__name__)
+                    log.warning(f"Validation failed after repair (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
+                    # Could add correction prompt here in future
                     continue
                 else:
                     raise
