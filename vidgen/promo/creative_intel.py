@@ -454,8 +454,7 @@ Return JSON object with these fields:
             visual_dev = parse_gemini_response(
                 response.text,
                 VisualDevelopment,
-                allow_repair=True,
-                max_repair_attempts=2
+                allow_repair=True
             )
             
             # Validate shot count
