@@ -165,8 +165,7 @@ Return JSON matching CommercialConceptSet schema:
             concept_set = parse_gemini_response(
                 response.text,
                 CommercialConceptSet,
-                allow_repair=True,
-                max_repair_attempts=2
+                allow_repair=True
             )
             
             # Validate concept count matches request
