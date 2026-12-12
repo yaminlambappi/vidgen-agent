@@ -452,10 +452,12 @@ def parse_gemini_response(
         data = normalize_gemini_response(raw_json, expected_model)
         return expected_model.model_validate(data)
     except ValidationError as exc:
-        log.warning(f"Initial validation failed: {exc}")
+        log.warning(f"Initial validation failed with {len(exc.errors())} errors")
         
         if not allow_repair:
             raise
+        
+        log.info("Attempting structural repairs...")
         
         # Attempt safe structural repair
         repaired_data = repair_gemini_response(
@@ -466,15 +468,18 @@ def parse_gemini_response(
         )
         
         if repaired_data is None:
-            log.error("Structural repair failed or semantic errors detected")
-            # If Gemini retry available, let caller handle it
-            if gemini_retry_fn:
-                log.info("Semantic errors require Gemini correction, not automatic repair")
+            log.error("Structural repair returned None (semantic errors detected or no repairs possible)")
             raise
+        
+        log.info("Structural repairs completed, re-validating...")
         
         # Validate repaired response
         try:
-            return expected_model.model_validate(repaired_data)
+            result = expected_model.model_validate(repaired_data)
+            log.info("✓ Repaired response validates successfully")
+            return result
         except ValidationError as repair_exc:
-            log.error(f"Repaired response still invalid: {repair_exc}")
+            log.error(f"Repaired response still has {len(repair_exc.errors())} validation errors:")
+            for err in repair_exc.errors()[:5]:
+                log.error(f"  - {err['loc']}: {err['msg']}")
             raise
