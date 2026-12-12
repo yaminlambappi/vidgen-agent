@@ -100,10 +100,17 @@ def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root:
             # Log FULL exception details for debugging
             log.error(f"Gemini storyboard failed: {exc}", exc_info=True)
             
-            # In production mode, allow fallback after 3 retries
-            # (Gemini storyboard quality is inconsistent)
-            log.warning("Gemini storyboard failed after retries, using offline fallback")
-            log.warning(f"Last error: {exc}")
+            # In production mode, allow fallback to offline storyboard
+            # Only after exhausting Gemini retries
+            log.warning("Gemini storyboard failed after retries")
+            if settings.FILM_MODE != "production":
+                log.warning("Simulation mode: using offline fallback")
+            else:
+                log.error(f"Production mode: Gemini storyboard validation failed: {exc}")
+                # In production, FAIL - require valid Gemini storyboard
+                raise RuntimeError(
+                    f"Gemini storyboard validation failed in production mode after {max_generation_attempts} attempts"
+                ) from exc
     
     return offline_plan(brief, bpm=bpm), "local"
 

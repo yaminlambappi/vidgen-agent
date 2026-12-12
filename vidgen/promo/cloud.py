@@ -50,9 +50,12 @@ class Cloud:
         )
 
     def _json(self, parts, schema: type, operation: str) -> dict:
-        # Use JSON-mode without strict schema (Gemini schema validation bug)
-        # Add explicit JSON structure description to prompt
-        # Retry on malformed JSON or validation errors
+        # Use Gemini structured output with explicit schema
+        # Build JSON schema from Pydantic model
+        from vidgen.utils.gemini_schema import simplify_schema_for_gemini
+        
+        json_schema = simplify_schema_for_gemini(schema.model_json_schema())
+        
         max_generation_attempts = 3
         last_error = None
         
@@ -63,21 +66,22 @@ class Cloud:
                         model=settings.PROMO_GEMINI_MODEL, contents=parts,
                         config=types.GenerateContentConfig(
                             response_mime_type="application/json",
-                            max_output_tokens=6144, temperature=0.3,
+                            response_schema=json_schema,
+                            max_output_tokens=6144,
+                            temperature=0.3,
                         ),
                     ),
                     "gemini", settings.PROMO_GEMINI_MODEL, operation, max_attempts=2,
                     before_attempt=lambda: self.budget.reserve("gemini", operation),
                 )
                 
-                # Parse and validate with structural repair only
+                # Parse with minimal mechanical repair only
                 result = parse_gemini_response(
                     response.text,
                     schema,
                     allow_repair=True
                 )
                 
-                # Success - return the validated model
                 return result.model_dump()
                 
             except json.JSONDecodeError as exc:
@@ -85,23 +89,43 @@ class Cloud:
                 if attempt < max_generation_attempts - 1:
                     import logging
                     log = logging.getLogger(__name__)
-                    log.warning(f"Gemini returned malformed JSON (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
+                    log.warning(f"Malformed JSON (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
                     continue
                 else:
                     raise
             except ValidationError as exc:
-                # Validation failed even after repair - this is a semantic error
                 last_error = exc
+                
+                # Check if errors are only string_too_long
+                string_errors = [e for e in exc.errors() if e['type'] == 'string_too_long']
+                if string_errors and len(string_errors) == len(exc.errors()) and attempt < max_generation_attempts - 1:
+                    # Re-prompt with length constraints
+                    import logging
+                    log = logging.getLogger(__name__)
+                    log.warning(f"String length violations, re-prompting with constraints...")
+                    
+                    constraint_msg = "\n\nIMPORTANT LENGTH CONSTRAINTS:\n"
+                    for err in string_errors[:3]:
+                        field = '.'.join(str(x) for x in err['loc'])
+                        max_len = err['ctx']['max_length']
+                        constraint_msg += f"- {field}: MAXIMUM {max_len} characters (you exceeded this)\n"
+                    
+                    # Add constraint message to prompt
+                    if isinstance(parts, list):
+                        parts = parts + [constraint_msg]
+                    else:
+                        parts = [parts, constraint_msg]
+                    continue
+                
                 if attempt < max_generation_attempts - 1:
                     import logging
                     log = logging.getLogger(__name__)
-                    log.warning(f"Validation failed after repair (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
-                    # Could add correction prompt here in future
+                    log.warning(f"Validation failed (attempt {attempt + 1}/{max_generation_attempts}), retrying...")
                     continue
                 else:
+                    # In production, FAIL - no silent fallback
                     raise
         
-        # Should not reach here, but for safety
         raise last_error if last_error else RuntimeError("JSON generation failed")
 
     @staticmethod
@@ -189,10 +213,20 @@ class Cloud:
             f"{concept_block} "
             f"{visual_block} "
             "Never start the hook with the brand name. Never invent testimonials, metrics, or discounts. "
-            "\n\nReturn JSON object with field 'shots' containing array of shot objects. Each shot has fields: "
-            "beat, duration, source, asset_index, motion, edit_technique, crop_variant, headline, voiceover, "
-            "visual, text_layer, sfx. "
-            "\nBrief data: " + json.dumps(facts, ensure_ascii=False)
+            "\n\nSTRICT FIELD CONSTRAINTS:\n"
+            "- motion: MUST be EXACTLY one of: push_in, pull_back, pan_left, pan_right, steam, light_sweep, whip_pan, static\n"
+            "  DO NOT use: zoom_in, zoom_out, pan_up, pan_down, none, or any variants\n"
+            "- edit_technique: MUST be one of: trim, speed_ramp, punch_in, match_cut, ken_burns_accent, fallback_crop, end_card\n"
+            "- crop_variant: INTEGER 0-5 (crop position: 0=center, 1=left, 2=right, etc). NOT '16:9' or any string\n"
+            "- asset_index: INTEGER >= 1 (1-based index of client photos/clips)\n"
+            "- text_layer: MUST be one of: headline, captions, none\n"
+            "- sfx: MUST be one of: none, whoosh, hit, riser\n"
+            "- beat: MUST be one of: hook, problem, solution, proof, cta\n"
+            "- source: MUST be one of: client_video, image_to_video, ken_burns_accent, end_card\n"
+            "- headline: string, max 80 chars\n"
+            "- voiceover: string, max 220 chars\n"
+            "- visual: string, max 450 chars\n"
+            "\nReturn ONLY valid JSON with 'shots' array. Brief data: " + json.dumps(facts, ensure_ascii=False)
         )
         parts = [instruction]
         for label, batch in (("photo", images), ("clip", posters)):
