@@ -536,14 +536,27 @@ def generate(
     In production (real=True), stops after generating keyframes + low-res animatic + voice_options/
     until approved=True, guaranteeing zero Veo calls before preview approval.
     """
+    log.info("=" * 80)
+    log.info(f"STARTING PROMO PIPELINE v{PIPELINE_VERSION}")
+    log.info(f"Mode: {'PRODUCTION' if settings.is_production and not simulation else 'SIMULATION'}")
+    log.info(f"Brief: {brief.business_name} - {brief.duration}s")
+    log.info(f"Output: {out}")
+    log.info("=" * 80)
+    
     real = settings.is_production and not simulation
     effective_veo_cap = settings.MAX_VEO_CLIPS if max_veo_clips is None else int(max_veo_clips)
     budget = Budget(real, max_veo_clips=effective_veo_cap)
+    
+    log.info(f"Budget: real={real}, max_veo_clips={effective_veo_cap}")
+    
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     settings.VIDGEN_WORK_ROOT.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="promo-", dir=settings.VIDGEN_WORK_ROOT))
     notes = []
+    
+    log.info(f"Work directory: {root}")
+    
     try:
         storage = None
         cloud = None
