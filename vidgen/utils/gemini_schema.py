@@ -277,6 +277,17 @@ def repair_gemini_response(
         # Type coercion: unambiguous string-to-number
         if error_type in ('int_parsing', 'float_parsing'):
             if isinstance(value, str):
+                # Check if this is crop_variant with aspect ratio string (common Gemini mistake)
+                if field_name == 'crop_variant' and value in ('16:9', '9:16', '1:1'):
+                    # Gemini confused crop_variant with aspect_ratio, use default
+                    if is_list_item:
+                        current[field_name] = 0
+                    else:
+                        current[field_name] = 0
+                    structural_repairs += 1
+                    log.info(f"Structural repair: crop_variant '{value}' (aspect ratio) → 0")
+                    continue
+                
                 # Semantic mappings for common string representations
                 semantic_int_mappings = {
                     'center': 0, 'centre': 0, 'middle': 0,
@@ -330,6 +341,36 @@ def repair_gemini_response(
                     structural_repairs += 1
                     log.info(f"Structural repair: adjusted '{field_name}' from {value} to {adjusted}")
         
+        # Literal/enum errors: ONLY map known unambiguous cases
+        elif error_type == 'literal_error':
+            if isinstance(value, str):
+                # Known motion enum mappings (unambiguous intent)
+                motion_mappings = {
+                    'zoom_in': 'push_in',
+                    'zoom_in_fast': 'push_in',
+                    'zoom_in_slow': 'push_in',
+                    'zoom_out': 'pull_back',
+                    'zoom_out_slow': 'pull_back',
+                    'pan_up': 'pan_right',  # Approximate as horizontal
+                    'pan_down': 'pan_left',  # Approximate as horizontal
+                    'slide_left': 'pan_left',
+                    'slide_right': 'pan_right',
+                }
+                
+                lower_value = value.lower().strip()
+                if field_name == 'motion' and lower_value in motion_mappings:
+                    mapped = motion_mappings[lower_value]
+                    if is_list_item:
+                        current[field_name] = mapped
+                    else:
+                        current[field_name] = mapped
+                    structural_repairs += 1
+                    log.info(f"Structural repair: motion '{value}' → '{mapped}'")
+                else:
+                    # Unknown enum - semantic error
+                    expected = error.get('ctx', {}).get('expected', '')
+                    semantic_errors.append((location, error_type, f"Invalid enum '{value}', expected {expected}"))
+        
         # === SEMANTIC ERRORS (unsafe, flagged for Gemini retry) ===
         
         # String too long: DO NOT auto-truncate creative content
@@ -337,14 +378,16 @@ def repair_gemini_response(
             max_length = error.get('ctx', {}).get('max_length')
             semantic_errors.append((location, error_type, f"String length {len(value)} exceeds {max_length} chars"))
         
-        # Literal/enum errors: DO NOT substitute arbitrary values
-        elif error_type == 'literal_error':
-            expected = error.get('ctx', {}).get('expected', '')
-            semantic_errors.append((location, error_type, f"Invalid enum value '{value}', expected one of {expected}"))
-        
         # Missing required fields: DO NOT invent content
         elif error_type == 'missing':
             semantic_errors.append((location, error_type, f"Missing required field '{field_name}'"))
+        
+        # Type errors (None where value required): semantic
+        elif error_type in ('int_type', 'string_type', 'float_type'):
+            if value is None:
+                semantic_errors.append((location, error_type, f"Required field '{field_name}' is None"))
+            else:
+                semantic_errors.append((location, error_type, f"Type mismatch for '{field_name}': {type(value)}"))
         
         # Other errors: semantic
         else:
