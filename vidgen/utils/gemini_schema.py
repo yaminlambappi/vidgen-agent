@@ -11,6 +11,7 @@ This module provides centralized response handling with validation and bounded r
 import copy
 import json
 import logging
+import sys
 from typing import Any, TypeVar, Type, Callable, Optional
 
 from pydantic import BaseModel, ValidationError
@@ -229,6 +230,7 @@ def repair_gemini_response(
     
     # Parse validation errors
     errors = validation_error.errors()
+    print(f"[REPAIR] Attempting structural repair for {len(errors)} validation errors", file=sys.stderr)
     log.info(f"Attempting structural repair for {len(errors)} validation errors")
     
     # Classify errors as structural (safe) vs semantic (unsafe)
@@ -278,15 +280,37 @@ def repair_gemini_response(
         if error_type in ('int_parsing', 'float_parsing'):
             if isinstance(value, str):
                 # Check if this is crop_variant with aspect ratio string (common Gemini mistake)
-                if field_name == 'crop_variant' and value in ('16:9', '9:16', '1:1'):
-                    # Gemini confused crop_variant with aspect_ratio, use default
-                    if is_list_item:
-                        current[field_name] = 0
-                    else:
-                        current[field_name] = 0
-                    structural_repairs += 1
-                    log.info(f"Structural repair: crop_variant '{value}' (aspect ratio) → 0")
-                    continue
+                if field_name == 'crop_variant':
+                    # Aspect ratios or position strings
+                    if value in ('16:9', '9:16', '1:1'):
+                        # Gemini confused crop_variant with aspect_ratio, use default center
+                        if is_list_item:
+                            current[field_name] = 0
+                        else:
+                            current[field_name] = 0
+                        structural_repairs += 1
+                        log.info(f"Structural repair: crop_variant '{value}' (aspect ratio) → 0")
+                        continue
+                    # Position strings (Gemini invented these)
+                    crop_position_map = {
+                        'center': 0, 'centre': 0, 'middle': 0,
+                        'left': 1, 'right': 2,
+                        'top': 3, 'bottom': 4,
+                        'top_left': 1, 'top_right': 2,
+                        'bottom_left': 1, 'bottom_right': 2,
+                        'upper_left': 1, 'upper_right': 2,
+                        'lower_left': 1, 'lower_right': 2,
+                    }
+                    lower_val = value.lower().strip()
+                    if lower_val in crop_position_map:
+                        mapped = crop_position_map[lower_val]
+                        if is_list_item:
+                            current[field_name] = mapped
+                        else:
+                            current[field_name] = mapped
+                        structural_repairs += 1
+                        log.info(f"Structural repair: crop_variant '{value}' → {mapped}")
+                        continue
                 
                 # Semantic mappings for common string representations
                 semantic_int_mappings = {
@@ -350,11 +374,25 @@ def repair_gemini_response(
                     'zoom_in_fast': 'push_in',
                     'zoom_in_slow': 'push_in',
                     'zoom_out': 'pull_back',
+                    'zoom_out_fast': 'pull_back',
                     'zoom_out_slow': 'pull_back',
                     'pan_up': 'pan_right',  # Approximate as horizontal
                     'pan_down': 'pan_left',  # Approximate as horizontal
+                    'pan_left_slow': 'pan_left',
+                    'pan_right_slow': 'pan_right',
                     'slide_left': 'pan_left',
                     'slide_right': 'pan_right',
+                    'none': 'static',
+                    'still': 'static',
+                    'stationary': 'static',
+                }
+                
+                # Edit technique mappings  
+                edit_mappings = {
+                    'none': 'trim',
+                    'cut': 'trim',
+                    'straight_cut': 'trim',
+                    'hard_cut': 'trim',
                 }
                 
                 lower_value = value.lower().strip()
@@ -366,6 +404,14 @@ def repair_gemini_response(
                         current[field_name] = mapped
                     structural_repairs += 1
                     log.info(f"Structural repair: motion '{value}' → '{mapped}'")
+                elif field_name == 'edit_technique' and lower_value in edit_mappings:
+                    mapped = edit_mappings[lower_value]
+                    if is_list_item:
+                        current[field_name] = mapped
+                    else:
+                        current[field_name] = mapped
+                    structural_repairs += 1
+                    log.info(f"Structural repair: edit_technique '{value}' → '{mapped}'")
                 else:
                     # Unknown enum - semantic error
                     expected = error.get('ctx', {}).get('expected', '')
@@ -394,15 +440,19 @@ def repair_gemini_response(
             semantic_errors.append((location, error_type, error.get('msg', 'Unknown error')))
     
     if semantic_errors:
+        print(f"[REPAIR] Found {len(semantic_errors)} semantic errors (returning None)", file=sys.stderr)
         log.warning(f"Found {len(semantic_errors)} semantic errors requiring Gemini correction:")
         for location, err_type, msg in semantic_errors[:5]:
+            print(f"[REPAIR]   - {location}: {msg}", file=sys.stderr)
             log.warning(f"  - {location}: {msg}")
         return None  # Trigger retry with correction prompt
     
     if structural_repairs > 0:
+        print(f"[REPAIR] Made {structural_repairs} safe structural repairs", file=sys.stderr)
         log.info(f"Made {structural_repairs} safe structural repairs")
         return data
     else:
+        print("[REPAIR] No safe structural repairs possible (returning None)", file=sys.stderr)
         log.warning("No safe structural repairs possible")
         return None
 
@@ -452,11 +502,13 @@ def parse_gemini_response(
         data = normalize_gemini_response(raw_json, expected_model)
         return expected_model.model_validate(data)
     except ValidationError as exc:
+        print(f"[REPAIR] Initial validation failed with {len(exc.errors())} errors", file=sys.stderr)
         log.warning(f"Initial validation failed with {len(exc.errors())} errors")
         
         if not allow_repair:
             raise
         
+        print("[REPAIR] Attempting structural repairs...", file=sys.stderr)
         log.info("Attempting structural repairs...")
         
         # Attempt safe structural repair
@@ -468,9 +520,11 @@ def parse_gemini_response(
         )
         
         if repaired_data is None:
+            print("[REPAIR] Structural repair returned None", file=sys.stderr)
             log.error("Structural repair returned None (semantic errors detected or no repairs possible)")
             raise
         
+        print("[REPAIR] Structural repairs completed, re-validating...", file=sys.stderr)
         log.info("Structural repairs completed, re-validating...")
         
         # Validate repaired response
