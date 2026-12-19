@@ -108,8 +108,7 @@ class BrandValidator:
                     f"Logo filename '{display_name}' may not match company '{company_name}'. "
                     f"Verify this is the correct logo."
                 )
-        elif production_mode:
-            failures.append("No logo provided. Production commercials require a company logo.")
+
         
         # 2. Check image assets
         for idx, img_path in enumerate(image_paths, 1):

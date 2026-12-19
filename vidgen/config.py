@@ -16,7 +16,7 @@ class Settings:
 
     GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT", "")
     GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-    GCS_BUCKET = os.getenv("GCS_BUCKET", "vidgen-media-assets")
+    GCS_BUCKET = os.getenv("GCS_BUCKET", "vidgen-ag")
 
     GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-3.5-flash")
     VEO_MODEL = os.getenv("VEO_MODEL", "veo-3.1-generate-001")
