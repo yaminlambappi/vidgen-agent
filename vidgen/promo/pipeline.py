@@ -832,7 +832,7 @@ def generate(
         # === PHASE 5: IMAGEN KEYFRAME GENERATION ===
         # Generate unique keyframes for each shot using VisualDeveloper prompts
         # This replaces placeholder/repeated client images with narrative-specific scenes
-        if cloud and not autonomous and visual_plan and hasattr(visual_plan, 'shots'):
+        if cloud and visual_plan and hasattr(visual_plan, 'shots'):
             imagen_generated = 0
             for i, shot in enumerate(plan.shots, 1):
                 # Only generate for image_to_video and ken_burns shots (not end_card or client_video)
