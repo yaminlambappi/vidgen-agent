@@ -138,7 +138,6 @@ Return JSON matching CommercialConceptSet schema:
 """
         
         try:
-            self.budget.reserve("gemini", "commercial_creative_director")
             
             # Use Gemini-compatible schema (inline $ref)
             # CommercialConceptSet works reliably with structured output
@@ -158,6 +157,7 @@ Return JSON matching CommercialConceptSet schema:
                 "gemini",
                 settings.PROMO_GEMINI_MODEL,
                 "commercial_creative_director",
+                before_attempt=lambda: self.budget.reserve("gemini", "commercial_creative_director"),
                 max_attempts=2,
             )
             
@@ -168,27 +168,19 @@ Return JSON matching CommercialConceptSet schema:
                 allow_repair=True
             )
             
-            # Validate concept count matches request
-            if len(concept_set.concepts) != num_concepts:
-                log.warning(f"Requested {num_concepts} concepts, got {len(concept_set.concepts)}")
-            
-            # Validate selected_index is in range
-            if not (0 <= concept_set.selected_index < len(concept_set.concepts)):
-                log.warning(f"Invalid selected_index {concept_set.selected_index}, defaulting to 0")
-                concept_set.selected_index = 0
-            
-            # Validate scores match concepts
-            if len(concept_set.scores) != len(concept_set.concepts):
-                log.warning(f"Score count mismatch: {len(concept_set.scores)} scores for {len(concept_set.concepts)} concepts")
-            
+            if len(concept_set.concepts) != num_concepts or len(concept_set.scores) != num_concepts:
+                raise ValueError("concept and score counts must match")
+            if not 0 <= concept_set.selected_index < num_concepts:
+                raise ValueError("selected concept index is invalid")
+            if len({c.narrative_strategy.casefold() for c in concept_set.concepts}) != num_concepts:
+                raise ValueError("duplicate concept strategies")
             log.info(f"Creative Director selected concept: '{concept_set.selected_concept.title}' "
                     f"(score: {concept_set.selected_score.total_score}/70)")
             
             return concept_set
             
         except (ValidationError, json.JSONDecodeError, KeyError) as exc:
-            log.error(f"Creative Director generation failed: {type(exc).__name__}: {exc}")
-            return self._offline_concepts(brief, brand_profile, duration, voice_enabled, num_concepts)
+            raise ValueError("commercial concept generation failed validation") from exc
     
     def _offline_concepts(
         self,
@@ -409,10 +401,14 @@ Return JSON matching VisualDevelopment schema.
 """
         
         try:
-            self.budget.reserve("gemini", "visual_developer")
+            max_attempts = 3
+            last_error = None
             
-            # Describe expected JSON structure explicitly (Gemini schema bug workaround)
-            json_structure = """
+            for attempt in range(max_attempts):
+                try:
+                    
+                    # Describe expected JSON structure explicitly (Gemini schema bug workaround)
+                    json_structure = """
 Return JSON object with these fields:
 {
   "concept_title": string,
@@ -433,40 +429,85 @@ Return JSON object with these fields:
   "consistency_notes": string (max 200 chars)
 }
 """
+                    
+                    prompt_parts = [instruction + "\n\n" + json_structure]
+                    
+                    # Add length constraint reminder on retry
+                    if attempt > 0:
+                        prompt_parts.append(
+                            "\n\n⚠️ PREVIOUS RESPONSE EXCEEDED LENGTH LIMITS. "
+                            "CRITICAL: narrative_purpose MAX 120 chars, consistency_notes MAX 200 chars. "
+                            "Be CONCISE."
+                        )
+                    
+                    response = call_with_retry(
+                        lambda: self.client.models.generate_content(
+                            model=settings.PROMO_GEMINI_MODEL,
+                            contents="".join(prompt_parts),
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                max_output_tokens=8192,
+                                temperature=0.6,
+                            ),
+                        ),
+                        "gemini",
+                        settings.PROMO_GEMINI_MODEL,
+                        "visual_developer",
+                        before_attempt=lambda: self.budget.reserve("gemini", "visual_developer"),
+                        max_attempts=2,
+                    )
+                    
+                    # Parse and validate response with repair if needed
+                    visual_dev = parse_gemini_response(
+                        response.text,
+                        VisualDevelopment,
+                        allow_repair=True
+                    )
+                    
+                    # Validate shot count
+                    if len(visual_dev.shots) != shot_count:
+                        log.warning(f"Requested {shot_count} shots, got {len(visual_dev.shots)}")
+                    
+                    log.info(f"Visual Developer created {len(visual_dev.shots)} unique shot prompts")
+                    
+                    return visual_dev
+                    
+                except ValidationError as exc:
+                    last_error = exc
+                    # Check if only string_too_long errors
+                    string_errors = [e for e in exc.errors() if e['type'] == 'string_too_long']
+                    if string_errors and attempt < max_attempts - 1:
+                        log.warning(f"Visual Developer length violations (attempt {attempt + 1}/{max_attempts}), retrying...")
+                        
+                        # Build specific feedback for each field
+                        length_feedback = "\n\n❌ PREVIOUS RESPONSE EXCEEDED LENGTH LIMITS:\n"
+                        for err in string_errors[:5]:
+                            field = '.'.join(str(x) for x in err['loc'])
+                            current_len = len(err.get('input', ''))
+                            max_len = err.get('ctx', {}).get('max_length')
+                            length_feedback += f"  - {field}: {current_len} chars (MAX {max_len} chars) - SHORTEN THIS FIELD\n"
+                        length_feedback += "\nGenerate a NEW response with ALL fields under their limits.\n"
+                        
+                        # Add to prompt for retry
+                        prompt_parts.append(length_feedback)
+                        continue
+                    else:
+                        raise
             
-            response = call_with_retry(
-                lambda: self.client.models.generate_content(
-                    model=settings.PROMO_GEMINI_MODEL,
-                    contents=instruction + "\n\n" + json_structure,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        max_output_tokens=8192,
-                        temperature=0.6,
-                    ),
-                ),
-                "gemini",
-                settings.PROMO_GEMINI_MODEL,
-                "visual_developer",
-                max_attempts=2,
-            )
-            
-            # Parse and validate response with repair if needed
-            visual_dev = parse_gemini_response(
-                response.text,
-                VisualDevelopment,
-                allow_repair=True
-            )
-            
-            # Validate shot count
-            if len(visual_dev.shots) != shot_count:
-                log.warning(f"Requested {shot_count} shots, got {len(visual_dev.shots)}")
-            
-            log.info(f"Visual Developer created {len(visual_dev.shots)} unique shot prompts")
-            
-            return visual_dev
+            if last_error:
+                raise last_error
             
         except (ValidationError, json.JSONDecodeError, KeyError) as exc:
             log.error(f"Visual Developer generation failed: {type(exc).__name__}: {exc}")
+            
+            # In production mode, FAIL instead of using offline fallback
+            if settings.FILM_MODE == "production" and settings.ALLOW_REAL_GENERATION:
+                raise RuntimeError(
+                    f"Visual Developer failed in production mode after {max_attempts} attempts: {exc}"
+                ) from exc
+            
+            # Simulation mode: use offline fallback
+            log.warning("Using offline visual development fallback (simulation mode only)")
             return self._offline_visual_development(concept, brand_profile, duration, storyboard)
     
     def _offline_visual_development(
@@ -509,6 +550,12 @@ Return JSON object with these fields:
                 f"No text, logos, or captions."
             )
             
+            # Truncate narrative_purpose to max 120 chars
+            shot_summary = concept.shots_summary[i] if i < len(concept.shots_summary) else 'transition'
+            narrative_purpose = f"{beat} beat: {shot_summary}"
+            if len(narrative_purpose) > 120:
+                narrative_purpose = narrative_purpose[:117] + "..."
+            
             shots.append(VisualPrompt(
                 shot_number=i + 1,
                 beat=beat,
@@ -517,7 +564,7 @@ Return JSON object with these fields:
                 lighting="natural dramatic lighting",
                 color_palette=f"{primary}, {accent}",
                 mood=concept.emotional_core,
-                narrative_purpose=f"{beat} beat: {concept.shots_summary[i] if i < len(concept.shots_summary) else 'transition'}",
+                narrative_purpose=narrative_purpose,
                 full_prompt=full_prompt,
             ))
         

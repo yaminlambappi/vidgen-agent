@@ -9,6 +9,7 @@ from pathlib import Path
 from vidgen.config import settings
 from vidgen.promo.budget import Budget, BudgetExhausted
 from vidgen.utils.retry import RateLimitExhausted
+from vidgen.utils.evidence import digest, export_evidence, write_json
 
 from . import board, media
 from .schema import (
@@ -42,6 +43,8 @@ def generate(
     out: Path,
     *,
     simulation: bool = False,
+    autonomous: bool = False,
+    stop_after: str | None = None,
     concept: int | None = None,
     keyframes: dict | None = None,
     takes: dict | None = None,
@@ -51,17 +54,41 @@ def generate(
     out.mkdir(parents=True, exist_ok=True)
     real = bool(settings.is_production and not simulation)
     limit = job_budget(request.budget_usd)
+    if stop_after not in (None, "concept", "keyframes", "takes"):
+        raise CinematicError("unknown stop")
+    if real:
+        if not settings.OWNER_BUDGET_USD or not settings.OWNER_RUN_ID:
+            raise CinematicError("live cinematic run requires explicit owner authorization")
+        limit = min(limit, float(settings.OWNER_BUDGET_USD), float(settings.CINEMATIC_JOB_BUDGET_USD), 25)
     state = _load_state(out, request, limit)
+    mode = "production" if real else "simulation"
+    if state.get("mode", mode) != mode or (real and "mode" not in state and (out / "job_state.json").exists()):
+        raise CinematicError("mode changed or unknown provenance. Use a fresh directory")
+    state["mode"] = mode
+    state["autonomous"] = autonomous
+    choices = state.setdefault("selections", {})
+    if real and not fits_budget(state["estimate"], limit):
+        raise CinematicError("planned production exceeds the owner cap before any paid call")
     if state["estimate"]["veo_takes"] > int(settings.CINEMATIC_MAX_VEO_CLIPS):
         raise CinematicError(
             f"this cut needs {state['estimate']['veo_takes']} Veo takes, above CINEMATIC_MAX_VEO_CLIPS"
         )
     budget = _budget(real, limit, state["estimate"]["veo_takes"])
-    budget.restore(state.get("budget_events") or [])
+    if real:
+        from vidgen.providers.storage import CloudStorageProvider
+        budget.bind_owner(CloudStorageProvider())
+    else:
+        budget.restore(state.get("budget_events") or [])
     if not state.get("concepts"):
         _fill_concepts(state, request, real, budget)
     _write_concepts(out, state, limit, budget)
-    if concept is None:
+    if autonomous and concept is None:
+        selected = min(state["concepts"], key=lambda item: item["rank"])
+        concept = state.get("selected_concept") or selected["index"]
+        choices.setdefault("concept", {"source": "automatic", "reason": "highest ranked feasible concept"})
+    elif concept is not None:
+        choices["concept"] = {"source": "explicit"}
+    if concept is None or stop_after == "concept":
         _write_cost(out, state, budget, real)
         return _stop(out, state, real, budget, "awaiting_concept",
                      "Pick a concept. Passing --concept N is the approval. No concept was selected.")
@@ -69,24 +96,51 @@ def generate(
         raise CinematicError(
             f"planned worst case ${state['estimate']['worst_case_usd']:.2f} exceeds the ${limit:.2f} hard cap"
         )
+    if state.get("selected_concept") != concept:
+        choices.pop("keyframes", None)
+        choices.pop("takes", None)
     _select_concept(out, state, int(concept))
     treatment = _ensure_treatment(state)
     (out / "treatment.md").write_text(treatment_markdown(treatment, _selected(state)), encoding="utf-8")
+    if autonomous and not request.company:
+        sentences = [s.strip() for s in request.story.split(".") if s.strip()]
+        for n, shot in enumerate(treatment.shots):
+            shot.action = sentences[round(n * (len(sentences)-1) / max(1, len(treatment.shots)-1))] + ". " + shot.role
+            shot.speed_ramp = False
+            shot.focal_x = .5
+        state["treatment"] = treatment.model_dump()
+        (out / "treatment.md").write_text(treatment_markdown(treatment, _selected(state)))
     _ensure_keyframes(out, state, real, budget)
     _write_cost(out, state, budget, real)
+    if stop_after == "keyframes":
+        return _stop(out, state, real, budget, "awaiting_keyframes", "Stopped at keyframes on request.")
+    if keyframes is not None:
+        choices["keyframes"] = {"source": "explicit"}
+    elif autonomous and not state.get("keyframe_picks"):
+        keyframes = _auto_picks(state["keyframes"], "candidates", real)
+        choices["keyframes"] = {"source": "automatic", "reason": "best eligible image rank"}
     if keyframes is not None:
         _set_picks(out, state, "keyframe_picks", _validate_picks(keyframes, state, "keyframes"), "takes")
     elif not state.get("keyframe_picks"):
         board.write_board(out / "review_board.html", board.keyframe_board(state["keyframes"], out_hint=str(out)))
         return _stop(out, state, real, budget, "awaiting_keyframes",
                      "Pick one still per shot. The preselected radio is a rank, not an approval.")
+    _check_picks(out, state["keyframes"], "candidates", state["keyframe_picks"], real)
+    _save(out, state, budget)
     _ensure_takes(out, state, real, budget)
     _write_cost(out, state, budget, real)
     board.write_board(out / "review_board.html", board.take_board(state["takes"], out_hint=str(out)))
-    if takes is None:
+    if takes is not None:
+        choices["takes"] = {"source": "explicit"}
+    elif autonomous and stop_after != "takes":
+        takes = state.get("take_picks") or _auto_picks(state["takes"], "takes", real)
+        choices.setdefault("takes", {"source": "automatic", "reason": "highest eligible motion and review rank"})
+    if takes is None or stop_after == "takes":
         return _stop(out, state, real, budget, "awaiting_takes",
                      "Pick one take per shot. The preselected radio is the highest motion rank, not an approval.")
     state["take_picks"] = _validate_picks(takes, state, "takes")
+    _check_picks(out, state["takes"], "takes", state["take_picks"], real)
+    _save(out, state, budget)
     _finish(out, state, real, budget)
     return {
         "status": "measurements_ready",
@@ -97,6 +151,39 @@ def generate(
         "quality_report": json.loads((out / "quality_report.json").read_text(encoding="utf-8")),
         "message": "Measurements are in quality_report.json and qa_report.md. They do not say whether the film works.",
     }
+
+
+def _eligible(item, real):
+    review = item.get("ai_evaluation") or {}
+    if review.get("critical_defects") or review.get("approval_decision") is False:
+        return False
+    return not real or (review.get("approval_decision") is True and item.get("source", "veo") == "veo")
+
+
+def _auto_picks(rows, key, real):
+    picks = {}
+    for row in rows:
+        options = [item for item in row[key] if _eligible(item, real)]
+        if not options:
+            raise CinematicError(f"shot {row['index']} has no eligible {key}")
+        picks[row["index"]] = min(options, key=lambda item: item.get("rank", 999))["index"]
+    return picks
+
+
+def _check_picks(out, rows, key, picks, real):
+    for row in rows:
+        number = row["index"]
+        chosen = picks.get(str(number), picks.get(number))
+        item = next((i for i in row[key] if i["index"] == chosen), None)
+        if not item or not _eligible(item, real):
+            raise CinematicError(f"shot {number} has a missing or rejected {key} selection")
+        path = out / item["src"]
+        if real and key == "takes" and _read_take_provenance(path) != "veo":
+            raise CinematicError(f"shot {number} has no production provenance")
+        sha = digest(path)
+        if item.get("sha256", sha) != sha:
+            raise CinematicError(f"shot {number} changed after review")
+        item["sha256"] = sha
 
 
 def _budget(real: bool, limit: float, veo_takes: int) -> Budget:
@@ -118,6 +205,7 @@ def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
         saved = json.loads(path.read_text(encoding="utf-8"))
         if saved.get("request") == locked and float(saved.get("budget_usd", -1)) == float(limit):
             return saved
+        raise CinematicError("saved inputs or budget differ. Use a new directory")
     count = len(allocate_shots(request.duration, bpm_for(request.tone)))
     return {
         "version": 1,
@@ -511,7 +599,7 @@ def _write_take_provenance(take_path: Path, source: str) -> None:
     marker = take_path.with_suffix(take_path.suffix + ".provenance.json")
     try:
         marker.write_text(
-            json.dumps({"source": source, "file": take_path.name}), encoding="utf-8"
+            json.dumps({"source": source, "file": take_path.name, "sha256": digest(take_path)}), encoding="utf-8"
         )
     except OSError:
         pass  # provenance is best-effort persistence; the pipeline state also records source
@@ -523,7 +611,10 @@ def _read_take_provenance(take_path: Path) -> str | None:
     if not marker.is_file():
         return None
     try:
-        return json.loads(marker.read_text(encoding="utf-8")).get("source")
+        entry = json.loads(marker.read_text(encoding="utf-8"))
+        if entry.get("sha256") and entry["sha256"] != digest(take_path):
+            return None
+        return entry.get("source")
     except (OSError, ValueError):
         return None
 
@@ -548,7 +639,9 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
         nxt = treatment.shots[position + 1] if position + 1 < len(treatment.shots) else None
         last_path = out / f"keyframes/shot-{nxt.index:02d}-c{picks[nxt.index]}.jpg" if nxt else None
         takes = []
-        for take_index in range(1, take_count(shot) + 1):
+        glass = not real and state.get("autonomous") and "glass" in state["request"]["story"].lower() and any(
+            word in state["request"]["story"].lower() for word in ("vessel", "blow", "molten"))
+        for take_index in range(1, (2 if glass else take_count(shot)) + 1):
             mode = generation_mode(
                 shot, take_index,
                 has_next=bool(last_path and last_path.is_file()),
@@ -559,6 +652,8 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
             source = "simulation"
             remote_uri = None
             seed = seed_for(int(state["request"]["seed"]), shot.index, take_index)
+            if not real and dest.is_file() and _read_take_provenance(dest) != "simulated":
+                dest.replace(dest.with_suffix(".incomplete"))
             # Production resume safety: an existing take file is only trusted
             # when its provenance marker says "veo". Anything else (simulated
             # output from an earlier simulation run, or no marker at all) is
@@ -613,7 +708,10 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
                         )
                         continue  # no simulated footage in production
                 else:
-                    media.simulate_take(dest, seed)
+                    if glass:
+                        media.glass_study(dest, seed, shot, len(treatment.shots), state["selected_concept"])
+                    else:
+                        media.simulate_take(dest, seed + state["selected_concept"] * 29)
                     _write_take_provenance(dest, "simulated")
             elif real:
                 # The pre-check above already removed any file without a "veo"
@@ -701,7 +799,8 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
             mode_note["extend_note"] = "Extend uses the highest-ranked previous take available at generation time."
         rows.append({"index": shot.index, "hero": shot.hero, "takes": takes})
         best = next(item for item in takes if item["top"])
-        if best.get("remote_uri"):
+        previous_uri = None
+        if best.get("remote_uri") and _eligible(best, real):
             previous_uri = best["remote_uri"]
     state["takes"] = rows
 
@@ -944,7 +1043,8 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
     decisions = []
     for name, (canvas, letterbox, zoom) in outputs.items():
         title = work / f"title-{name}.png"
-        media.render_title_card(request, canvas, title)
+        if request.company or request.logo or request.cta:
+            media.render_title_card(request, canvas, title)
         pieces = []
         piece_dir = work / name.replace(".mp4", "")
         for shot in treatment.shots:
@@ -954,12 +1054,14 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
                 out / take["src"], piece, shot,
                 {"start": take["window_start"], "end": take["window_end"]},
                 canvas=canvas, focal_zoom=zoom, letterbox=letterbox,
-                title=title if shot.index == treatment.shots[-1].index else None,
+                title=title if title.is_file() and shot.index == treatment.shots[-1].index else None,
             )
             pieces.append(piece)
             if name == "master.mp4":
                 decisions.append({
                     "index": shot.index, "hero": shot.hero, "source": take["source"],
+                    "first": round(shot.start * 24), "end": round((shot.start + shot.duration) * 24),
+                    "action": shot.action, "source_sha256": take["sha256"], "src": take["src"],
                     "selected_take": take["index"], "selected_rank": take["rank"],
                     "agent_top_take": next(item["index"] for item in _shot_takes(state, shot.index) if item["top"]),
                     "window_start": take["window_start"], "window_end": take["window_end"],
@@ -1078,13 +1180,22 @@ def _write_measurements(out: Path, state: dict, real: bool) -> None:
             failures.append(f"shot {row['index']} window {length}s is outside 1.5-4s")
         if row["source_duration"] - length < 0.5:
             failures.append(f"shot {row['index']} window is the full clip")
+    if state.get("autonomous"):
+        evidence = export_evidence(master, state["decisions"], state["request"]["duration"] * 24,
+                                   out / "contact_sheet.jpg")
+        failures.extend(evidence["failures"])
+        write_json(out / "timeline.json", evidence)
+        from vidgen.utils.media import base, run
+        run(base("-ss", "0.5", "-i", str(master), "-frames:v", "1", "-vf", "scale=900:-2",
+                 str(out / "thumbnail.jpg")))
     quality = {
+        "creative_review": "unverified", "release_eligible": False,
         "technical_failures": failures,
         "master": measured,
         "letterbox": bool(state["request"]["letterbox"]),
         "frame_interpolation": "not applied; source clips are already 24 fps",
         "stabilization": "not applied; finishing did not measure a warp spike that required a repair",
-        "grade": "contrast, saturation, gamma, halation, vignette, and fine grain are in the finishing filter",
+        "grade": "source colors preserved during framing and assembly",
         "upscale": state["upscale"],
         "shots": state["decisions"],
         "opening_3s": opening,
@@ -1152,7 +1263,10 @@ def _validate_picks(picks: dict, state: dict, kind: str) -> dict[int, int]:
     for shot in treatment.shots:
         value = chosen[shot.index]
         limit = take_count(shot) if kind == "takes" else CANDIDATES_PER_SHOT
-        if not 1 <= int(value) <= limit:
+        rows = state.get(kind) or []
+        field = "candidates" if kind == "keyframes" else "takes"
+        present = [i["index"] for r in rows if r["index"] == shot.index for i in r[field]]
+        if value not in present and not 1 <= int(value) <= limit:
             raise CinematicError(f"shot {shot.index} {kind} choice {value} is outside 1..{limit}")
     return chosen
 
@@ -1214,7 +1328,7 @@ def _files(out: Path) -> dict:
     names = (
         "concepts.json", "concepts.md", "review_board.html", "cost_report.json",
         "treatment.json", "treatment.md", "quality_report.json", "qa_report.md",
-        "master.mp4", "final_16x9.mp4", "final_9x16.mp4",
+        "master.mp4", "final_16x9.mp4", "final_9x16.mp4", "timeline.json", "contact_sheet.jpg", "thumbnail.jpg",
     )
     return {name: str(out / name) for name in names if (out / name).is_file()}
 
@@ -1224,4 +1338,4 @@ def _save(out: Path, state: dict, budget: Budget | None = None) -> None:
         state["budget_events"] = list(budget.events)
     if state.get("treatment"):
         media.write_json(out / "treatment.json", state["treatment"])
-    media.write_json(out / "job_state.json", {key: value for key, value in state.items() if not str(key).startswith("_")})
+    write_json(out / "job_state.json", {key: value for key, value in state.items() if not str(key).startswith("_")})

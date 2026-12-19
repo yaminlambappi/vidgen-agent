@@ -1,6 +1,7 @@
 """Paid-editor quality bar, signalstats motion checks, and Gemini visual rubric."""
 from __future__ import annotations
 
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -138,6 +139,20 @@ def footage_faults(path: Path, *, final: bool = False) -> list[str]:
     return motion_quality_check(path, final=final)["faults"]
 
 
+def audio_faults(lufs, true_peak, lra, duration, narrated):
+    """LRA is descriptive on a short music excerpt. Loudness and headroom still apply."""
+    if not all(math.isfinite(x) for x in (lufs, true_peak, lra)):
+        return ["silent or unreadable audio measurements"]
+    issues = []
+    if duration > 15 and lra < MIN_AUDIO_LRA_LU:
+        issues.append(f"audio_lra_lu {lra:.2f} < {MIN_AUDIO_LRA_LU} LU")
+    if abs(lufs + 14.0) > 1.0:
+        issues.append(f"audio_loudness_lufs {lufs:.2f} outside -14 +/- 1 LUFS")
+    if true_peak >= -1.0:
+        issues.append(f"audio_true_peak_dbtp {true_peak:.2f} >= -1.0 dBTP")
+    return issues
+
+
 def evaluate_quality_bar(
     video_path: Path,
     *,
@@ -147,6 +162,7 @@ def evaluate_quality_bar(
     text_overlap_violations: int,
     end_card_repeats_brand: bool,
     sfx_count: int,
+    narrated: bool = True,
 ) -> dict:
     """Measure every paid-editor quality bar metric and return the quality_report.json structure."""
     info = probe(str(video_path))
@@ -174,12 +190,7 @@ def evaluate_quality_bar(
         failures.append(f"hook_duration_sec {hook_duration}s >= {MAX_HOOK_SECONDS}s")
     if frozen["frozen_frame_pct"] >= MAX_FROZEN_FRAME_PCT:
         failures.append(f"frozen_frame_pct {frozen['frozen_frame_pct']}% >= {MAX_FROZEN_FRAME_PCT}%")
-    if lra < MIN_AUDIO_LRA_LU:
-        failures.append(f"audio_lra_lu {lra:.2f} < {MIN_AUDIO_LRA_LU} LU")
-    if abs(lufs - (-14.0)) > 1.0:
-        failures.append(f"audio_loudness_lufs {lufs:.2f} outside -14 +/- 1 LUFS")
-    if true_peak >= -1.0:
-        failures.append(f"audio_true_peak_dbtp {true_peak:.2f} >= -1.0 dBTP")
+    failures.extend(audio_faults(lufs, true_peak, lra, duration, narrated))
     if min(width, height) != 1080:
         failures.append(f"resolution {width}x{height} is not 1080p")
     if not (24.0 <= fps <= 30.0):
@@ -217,3 +228,35 @@ def evaluate_quality_bar(
         "source_summary": source_summary,
         "shots": shot_reports,
     }
+
+
+def voice_evidence(path, lines, windows):
+    """Check the decoded mix against the time-stretched voice stem in 20ms blocks."""
+    import numpy as np
+
+    def envelope(source, speed=1):
+        raw = subprocess.run([ffmpeg(), "-v", "error", "-i", str(source), "-vn", "-af",
+                              f"atempo={speed}", "-ar", "8000", "-ac", "1", "-f", "f32le", "-"],
+                             capture_output=True, timeout=90, check=True).stdout
+        samples = np.frombuffer(raw, dtype="<f4")
+        return np.sqrt(np.mean(samples[:len(samples)//160*160].reshape(-1, 160)**2, axis=1))
+
+    mix = envelope(path)
+    rows = []
+    for i, (line, window) in enumerate(zip(lines, windows), 1):
+        if not line:
+            continue
+        start = round(window.voice_start * 50)
+        stem = envelope(line.path, window.speed)[:round(line.words[-1].end * 50 / window.speed)]
+        scores = []
+        for delta in range(-8, 9):
+            pos = start + delta
+            if pos < 0 or pos + len(stem) > len(mix) or len(stem) < 4:
+                continue
+            section = mix[pos:pos+len(stem)]
+            if min(stem.std(), section.std()) > 1e-6:
+                scores.append((float(np.corrcoef(stem, section)[0, 1]), delta))
+        score, lag = max(scores, default=(0, 99))
+        rows.append({"shot": i, "speed": window.speed, "offset_ms": lag * 20, "correlation": round(score, 3),
+                     "passed": score >= .45 and abs(lag) <= 4 and window.speed <= 1.18})
+    return rows

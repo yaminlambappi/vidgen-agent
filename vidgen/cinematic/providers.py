@@ -57,10 +57,8 @@ def choose_image_model(names: list[str]) -> str:
     preferences = (
         "gemini-3.1-pro-image",
         "gemini-3-pro-image",
-        "imagen-4",
         "gemini-3.1-flash-image",
-        "imagen-3.0",
-        "imagen-3",
+        "gemini-2.5-flash-image",
     )
     for preference in preferences:
         for name in names:
@@ -170,7 +168,7 @@ def render_veo_take(veo, storage, budget, *, prompt: str, dest: Path, remote: st
         last_frame=None if extend else last,
         extend_video=extend,
         timeout_seconds=settings.PROMO_VEO_TIMEOUT_SECONDS,
-        before_submit=lambda: budget.reserve("veo", shot_id, VEO_CLIP_SECONDS),
+        ledger=budget,
     )
     if result.status != "completed" or not result.artifact_uri:
         raise RuntimeError(result.error or result.status)

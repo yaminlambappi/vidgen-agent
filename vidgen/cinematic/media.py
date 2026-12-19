@@ -332,9 +332,7 @@ def _encode_piece(src, dest, start, end, dur, hero, scale_w, scale_h, left, top,
         head = f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[cut];"
     geometry = (
         f"[cut]scale={scale_w}:{scale_h}:flags=lanczos,crop={crop_size[0]}:{crop_size[1]}:{left}:{top},"
-        "eq=contrast=1.05:saturation=0.90:gamma=0.97,split[base][glow];"
-        "[glow]gblur=sigma=8[g];"
-        "[base][g]blend=all_mode=screen:all_opacity=0.14,vignette=PI/5,noise=alls=5:allf=t,format=yuv420p"
+        "setsar=1,format=yuv420p"
     )
     if pad:
         geometry += f",pad={pad[0]}:{pad[1]}:(ow-iw)/2:(oh-ih)/2:black"
@@ -351,7 +349,7 @@ def _encode_piece(src, dest, start, end, dur, hero, scale_w, scale_h, left, top,
         )
     else:
         graph = f"{head}{geometry},fps={FPS},tpad=stop_mode=clone:stop_duration=0.2[v]"
-    run(base(*inputs, "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", str(frames),
+    run(base(*inputs, "-filter_complex_threads", "2", "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", str(frames),
              *ENCODE, "-preset", "ultrafast", "-crf", "18", str(dest)))
 
 
@@ -410,3 +408,93 @@ def _hsl(hue: int, saturation: float, lightness: float) -> tuple[int, int, int]:
 
 def write_json(path: Path, value) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def glass_study(path, seed, shot, total, concept):
+    """Offline geometric proxy for the changing silhouette of a blown vessel. No people."""
+    import math
+    import subprocess
+
+    w, h = 768, 432
+    count = round((shot.duration + 1) * FPS)
+    focus = (shot.index + concept) % 3
+    with subprocess.Popen(base("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "24",
+                               "-i", "-", "-an", *ENCODE, "-preset", "ultrafast", "-crf", "15", str(path)),
+                          stdin=subprocess.PIPE) as proc:
+        for frame in range(count):
+            t = max(0, min(1, (frame - 12) / (count - 25)))
+            phase = (shot.index - 1 + t) / total
+            angle = math.tau * (phase * total + seed % 4 / 4)
+            dawn = min(1, max(0, (phase - .5) * 2))
+            im = Image.new("RGB", (w, h))
+            d = ImageDraw.Draw(im)
+            for y in range(h):
+                light = y / h
+                d.line((0, y, w, y), (int(17+76*light+80*dawn), int(18+52*dawn+12*light), int(35+52*dawn)))
+            # The rising disk and sliding banks of cloud share a continuous clock across cuts.
+            sun = 319 - 215*dawn
+            for j in range(8):
+                y = 36 + j * 31
+                xc = ((j*223 + phase*1320) % 1280)-256
+                band = (int(48+120*dawn),int(29+75*dawn),int(42+62*dawn))
+                d.ellipse((xc-210,y-7,xc+210,y+7),band)
+            d.ellipse((313,sun-71,455,sun+71), "#ffe3a6")
+            for i in range(3):
+                d.polygon([(0, h)] + [(x, 296+24*i+27*math.sin(x/90+i*5+phase)) for x in range(0,w+4,3)]
+                          + [(w,h)], ["#874847","#553346","#271f33"][i])
+            d.rectangle((0,366,w,h), "#160f20")
+            # Rolling heat at the bench gives way to the dawn reflection.
+            for j in range(15):
+                v = j / 15
+                a = 14 * math.sin(phase*total*6.28+j)
+                d.polygon([(u, 342+33*v+a+11*math.sin(u/42+phase*total*7+j*.25))
+                           for u in range(0,w+8,6)] + [(w, h),(0,h)],
+                          (int((128-105*v)*(1-dawn)+46), int(35+25*dawn), int(38+46*dawn)))
+            for j in range(74):
+                x=(479*j+70*t+seed%43)%w
+                y=(j*127-84*t*(1+j%3))%h
+                d.ellipse((x,y,x+1+j%2,y+1+j%2),"#fbac66")
+            # Build a rotational profile with a held base, a gathered belly and a flared lip.
+            inflate=min(1, phase*2.4)
+            neck=max(0, min(1,(phase-.37)*4))
+            lip=max(0, min(1,(phase-.62)*5))
+            zoom = (1,1.28,1.6)[focus] if shot.index / total < .8 else 1
+            height=(64+209*min(1,phase*1.6))*zoom
+            bottom=246+120*min(1,phase*1.8)
+            if phase < .78:
+                bottom+=14*math.sin(t*math.tau)
+            else:
+                bottom -= 28
+            x=384+round(36*math.sin(phase*math.tau*total)*max(0,1-phase*1.3))
+            def radius(z):
+                return zoom*(12+inflate*82)*(max(.12,math.sin(.48+z*2.57))**.54*(1-neck*.68*z**3)+lip*.42*z**14)
+            if phase < .72 and bottom > height:
+                d.rectangle((x-6,0,x+6,bottom-height+7),"#2a1f29")
+                d.rectangle((x+1,0,x+3,bottom-height+5),"#d59777")
+            for j in range(int(height)):
+                z=j/height
+                r=radius(z)
+                y=bottom-j
+                glow=1-dawn*.82
+                d.line((x-r,y,x+r,y),(int(108+124*glow),int(44+98*z),int(52+83*dawn)))
+                for s in [-1,1]:
+                    d.line((x+s*r,y,x+s*r*.93,y),"#ffd68a",2)
+                for side in (-1, 1):
+                    swirl=math.sin(angle*1.5+z*5+side*1.3)
+                    d.line((x+r*swirl*.72,y,x+r*(swirl*.72+.16),y),
+                           (int(166+glow*76),int(108+87*z),int(88+82*dawn)),2)
+                k=math.sin(angle+z*2)
+                d.line((x+r*k*.75,y,x+r*(k*.75+.08),y),"#ffbc64",2)
+                d.line((x-r*.73,y,x-r*.64,y),"#fff0c8",2)
+            r=radius(1)
+            d.ellipse((x-r,bottom-height-4,x+r,bottom-height+4),"#642930","#ffda91",2)
+            if phase>.85:
+                r=2+22*(phase-.85)*6
+                for k in range(4):
+                    a=math.pi*k/4+phase
+                    dx,dy=r*math.cos(a),r*math.sin(a)
+                    d.line((417-dx,143-dy,417+dx,143+dy),"#fff9ce",2)
+            proc.stdin.write(im.tobytes())
+        proc.stdin.close()
+        if proc.wait():
+            raise CinematicError("could not encode glass motion study")

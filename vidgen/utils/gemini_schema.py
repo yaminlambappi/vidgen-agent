@@ -18,6 +18,23 @@ from pydantic import BaseModel, ValidationError
 
 log = logging.getLogger(__name__)
 
+# Repairs log for review
+_repairs_log = []
+
+def get_repairs_log():
+    """Return all repairs made in this session for logging to plan_repairs.json."""
+    return _repairs_log
+
+def _log_repair(field_path: str, old_value: Any, new_value: Any, reason: str):
+    """Log a repair for review."""
+    _repairs_log.append({
+        "field": field_path,
+        "old_value": str(old_value),
+        "new_value": str(new_value),
+        "reason": reason
+    })
+    log.info(f"Repair: {field_path}: {old_value} → {new_value} ({reason})")
+
 T = TypeVar('T', bound=BaseModel)
 
 
@@ -45,11 +62,13 @@ def inline_schema_refs(schema: dict[str, Any]) -> dict[str, Any]:
                 ref_path = obj['$ref']
                 if ref_path.startswith('#/$defs/'):
                     def_name = ref_path.split('/')[-1]
+                    if f"$def:{def_name}" in path:
+                        raise ValueError("Recursive schema reference")
                     if def_name in defs:
                         # Inline the definition
                         inlined = copy.deepcopy(defs[def_name])
                         # Recursively resolve refs in the inlined definition
-                        return resolve_ref(inlined, path + [def_name])
+                        return resolve_ref(inlined, path + [f"$def:{def_name}"])
                     else:
                         raise ValueError(f"Reference {ref_path} not found in $defs")
                 else:
@@ -204,7 +223,7 @@ def repair_gemini_response(
     - Type coercion: "1" → 1, "2.5" → 2.5
     - Null handling: "none", "null", "" → None
     - Semantic int mapping: "center" → 0 (unambiguous)
-    - Boundary fix: asset_index=0 → 1 (minimum constraint)
+    - Asset identity requires explicit correction from the planner
     
     UNSAFE SEMANTIC CHANGES (disabled by default):
     - DO NOT substitute arbitrary enum values
@@ -304,6 +323,8 @@ def repair_gemini_response(
                     lower_val = value.lower().strip()
                     if lower_val in crop_position_map:
                         mapped = crop_position_map[lower_val]
+                        field_path = '.'.join(str(x) for x in location)
+                        _log_repair(field_path, value, mapped, f"crop_variant position mapping")
                         if is_list_item:
                             current[field_name] = mapped
                         else:
@@ -322,6 +343,8 @@ def repair_gemini_response(
                 lower_value = value.lower().strip()
                 if lower_value in semantic_int_mappings and error_type == 'int_parsing':
                     mapped_value = semantic_int_mappings[lower_value]
+                    field_path = '.'.join(str(x) for x in location)
+                    _log_repair(field_path, value, mapped_value, "semantic int mapping")
                     if is_list_item:
                         current[field_name] = mapped_value
                     else:
@@ -358,6 +381,8 @@ def repair_gemini_response(
             if min_value is not None and isinstance(value, (int, float)):
                 if value < min_value:
                     adjusted = min_value
+                    field_path = '.'.join(str(x) for x in location)
+                    _log_repair(field_path, value, adjusted, f"boundary adjustment (min {min_value})")
                     if is_list_item:
                         current[field_name] = adjusted
                     else:
@@ -398,6 +423,8 @@ def repair_gemini_response(
                 lower_value = value.lower().strip()
                 if field_name == 'motion' and lower_value in motion_mappings:
                     mapped = motion_mappings[lower_value]
+                    field_path = '.'.join(str(x) for x in location)
+                    _log_repair(field_path, value, mapped, f"motion enum mapping")
                     if is_list_item:
                         current[field_name] = mapped
                     else:
@@ -477,7 +504,7 @@ def parse_gemini_response(
     Safe structural repairs:
     - String "1" → int 1
     - String "center" → int 0
-    - asset_index=0 → 1
+    - Never infer an asset index
     
     Unsafe semantic changes (triggers retry):
     - String length violations (truncation loses content)
@@ -505,6 +532,8 @@ def parse_gemini_response(
         print(f"[REPAIR] Initial validation failed with {len(exc.errors())} errors", file=sys.stderr)
         log.warning(f"Initial validation failed with {len(exc.errors())} errors")
         
+        if any("asset_index" in error["loc"] for error in exc.errors()):
+            raise
         if not allow_repair:
             raise
         

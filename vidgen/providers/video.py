@@ -1,4 +1,5 @@
 """Veo video generation — confirmed working: veo-3.1-generate-001 on vidgen-504817."""
+import hashlib
 import random
 import tempfile
 import time
@@ -114,7 +115,7 @@ class VeoVideoGenerator(VideoGenerator):
                       project_id: str = "", shot_id: str = "", reference_assets: Iterable[dict] = (),
                       aspect_ratio: str = "16:9", generate_audio: bool = False,
                       negative_prompt: str = "", seed: Optional[int] = None, resolution: str = "",
-                      first_frame: str | None = None, before_submit=None,
+                      first_frame: str | None = None, before_submit=None, ledger=None,
                       timeout_seconds: int | None = None,
                       last_frame: str | None = None, extend_video: str | None = None,
                       compression_quality: str = "", fps: int | None = None, **_) -> GenerationJob:
@@ -124,6 +125,10 @@ class VeoVideoGenerator(VideoGenerator):
         # Veo only supports duration=8 seconds. Enforce unconditionally when refs present.
         # Without references, snap to nearest valid duration from settings.
         ref_list = list(reference_assets) if not isinstance(reference_assets, (list, tuple)) else list(reference_assets)
+        if ref_list and (first_frame or last_frame or extend_video):
+            raise ValueError("reference assets cannot be combined with frame inputs or extension")
+        if (last_frame and not first_frame) or (extend_video and first_frame):
+            raise ValueError("invalid frame and extension combination")
         if ref_list:
             dur = 8
         else:
@@ -154,17 +159,46 @@ class VeoVideoGenerator(VideoGenerator):
         elif first_frame:
             input_image = {"image": types.Image.from_file(location=first_frame)}
 
+        # A stable identity excludes the random destination. Reuse the original URI on resume.
+        identity = hashlib.sha256(repr((
+            self.model, shot_id, dur, aspect_ratio, resolution, generate_audio, seed, prompt,
+            negative_prompt, ref_list, extend_video, compression_quality, fps,
+            [hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (first_frame,last_frame) if p]
+        )).encode()).hexdigest()
+        name = f"veo/{identity}"
         def _submit():
-            print(f"[VEO] {shot_id} submitting...")
-            return self.client.models.generate_videos(
-                model=self.model, prompt=prompt, config=config, **input_image, **extend_input,
-            )
+            try:
+                return self.client.models.generate_videos(
+                    model=self.model, prompt=prompt, config=config, **input_image, **extend_input,
+                )
+            except Exception as exc:
+                if "429" in str(exc) or "resource_exhausted" in str(exc).lower():
+                    if ledger:
+                        ledger.checkpoint(name, status="retryable")
+                    raise
+                # No idempotency token is available. A transport failure can hide a successful POST.
+                raise AttemptBlocked("Veo submission failed or uncertain. Reconcile before retry.") from exc
 
         try:
-            op = call_with_retry(
-                fn=_submit, provider="veo", model=self.model,
-                operation=f"generate_shot/{shot_id}", before_attempt=before_submit,
-            )
+            prior = ledger.operation(name) if ledger else None
+            if prior and prior.get("artifact_uri"):
+                return GenerationJob(project_id=project_id, shot_id=shot_id, status="completed",
+                                     artifact_uri=prior["artifact_uri"])
+            if prior and prior.get("operation_id"):
+                op = types.GenerateVideosOperation(name=prior["operation_id"])
+                output_uri = prior["output_uri"]
+            else:
+                if prior and prior.get("status") != "retryable":
+                    raise AttemptBlocked("unknown outcome of an earlier Veo submission")
+                op = call_with_retry(
+                    fn=_submit, provider="veo", model=self.model,
+                    operation=f"generate_shot/{shot_id}",
+                    before_attempt=(lambda: ledger.reserve("veo", name, dur)) if ledger else before_submit,
+                )
+                if ledger:
+                    if not getattr(op, "name", None):
+                        raise AttemptBlocked("Veo operation ID missing. Reconciliation required")
+                    ledger.checkpoint(name, status="polling", operation_id=op.name, output_uri=output_uri)
             # An accepted operation can still be billed if polling times out.
             op = self._poll(op, timeout_seconds)
             if not op.done:
@@ -182,8 +216,9 @@ class VeoVideoGenerator(VideoGenerator):
 
             uri = self._extract_uri(op, output_uri, shot_id)
             if not uri or not isinstance(uri, str):
-                raise RuntimeError(f"no video URI in response. operation: {op}")
-            print(f"[VEO] {shot_id} ✓ {uri}")
+                raise RuntimeError("no video URI returned")
+            if ledger:
+                ledger.checkpoint(name, status="completed", artifact_uri=uri)
             return GenerationJob(project_id=project_id, shot_id=shot_id,
                                  status="completed", artifact_uri=uri)
 

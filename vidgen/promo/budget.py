@@ -1,4 +1,9 @@
 """Per-job reservations. Every attempted provider submission counts."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
 from decimal import Decimal
 
 from vidgen.config import settings
@@ -10,7 +15,7 @@ class BudgetExhausted(AttemptBlocked):
 
 
 class Budget:
-    def __init__(self, enabled: bool, *, max_veo_clips: int | None = None,
+    def __init__(self, enabled: bool, *, journal: Path | None = None, max_veo_clips: int | None = None,
                  budget_usd: float | str | None = None, veo_guard: int | None = None,
                  gemini_limit: int | None = None, image_limit: int | None = None,
                  inclusive_cap: bool = False, extra_providers: dict[str, tuple[int, str]] | None = None):
@@ -22,6 +27,9 @@ class Budget:
         extra_providers maps a provider name to (call ceiling, usd per unit).
         """
         self.enabled = enabled
+        self.journal = journal
+        self.storage = None
+        self.remote = None
         self.inclusive_cap = bool(inclusive_cap)
         self.limit = Decimal(str(settings.JOB_BUDGET_USD if budget_usd is None else budget_usd))
         guard_max = int(settings.MAX_VEO_CLIPS if veo_guard is None else veo_guard)
@@ -50,11 +58,82 @@ class Budget:
         if not self.limit.is_finite() or self.limit < 0:
             raise ValueError("JOB_BUDGET_USD must be a finite nonnegative dollar amount")
 
+        if journal and journal.is_file():
+            self.restore(json.loads(journal.read_text()))
+
+    def bind_owner(self, storage):
+        """One GCS generation-checked ledger per owner grant, including across retries/jobs."""
+        if not settings.OWNER_RUN_ID or not settings.OWNER_BUDGET_USD or not storage:
+            raise BudgetExhausted("live work requires an owner run ID, explicit owner budget and shared ledger")
+        grant = Decimal(settings.OWNER_BUDGET_USD)
+        if not grant.is_finite() or grant <= 0:
+            raise BudgetExhausted("invalid owner budget")
+        self.limit = min(self.limit, grant, Decimal("25"))
+        self.storage = storage
+        key = hashlib.sha256(settings.OWNER_RUN_ID.encode()).hexdigest()
+        self.remote = f"promo/allowances/{key}.json"
+        self._reload(self._read()[0])
+
+    def _read(self):
+        if self.storage:
+            value = self.storage.read_state(self.remote)
+            return (json.loads(value[0]), value[1]) if value else ([], 0)
+        if self.journal:
+            return (json.loads(self.journal.read_text()) if self.journal.exists() else []), 0
+        return self.events, 0
+
+    def _reload(self, rows):
+        self.events = []
+        self.calls = dict.fromkeys(self.limits, 0)
+        self.costs = dict.fromkeys(self.limits, Decimal(0))
+        self.restore(rows)
+
+    def _change(self, apply):
+        if self.storage:
+            for _ in range(10):
+                rows, generation = self._read()
+                self._reload(rows)
+                apply()
+                if self.storage.write_state(self.remote, json.dumps(self.events).encode(), generation):
+                    return
+            raise BudgetExhausted("concurrent ledger update failed")
+        elif self.journal:
+            self.journal.parent.mkdir(parents=True, exist_ok=True)
+            with self.journal.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self._reload(self._read()[0])
+                apply()
+                temp = self.journal.with_suffix(".tmp")
+                with temp.open("w") as f:
+                    json.dump(self.events, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                temp.replace(self.journal)
+        else:
+            apply()
+
+    def operation(self, name):
+        rows, _ = self._read()
+        return next((e for e in reversed(rows) if e["operation"] == name and e["provider"] == "veo"), None)
+
+    def checkpoint(self, name, **fields):
+        def update():
+            event = next(e for e in reversed(self.events) if e["operation"] == name)
+            event.update(fields)
+        self._change(update)
+
     @property
     def total(self):
         return sum(self.costs.values(), Decimal(0))
 
     def reserve(self, provider: str, operation: str, units: int = 1) -> None:
+        self._change(lambda: self._reserve(provider, operation, units))
+
+    def _reserve(self, provider, operation, units):
+        if provider == "veo" and (self.storage or self.journal):
+            prior = next((e for e in reversed(self.events) if e["operation"] == operation), None)
+            if prior and prior.get("status") != "retryable":
+                raise BudgetExhausted("pending or completed operation must be reconciled before submission")
         rates = dict(gemini=settings.PROMO_GEMINI_MAX_USD, imagen=settings.PROMO_IMAGE_USD,
                      gemini_image=settings.PROMO_IMAGE_USD,
                      veo=settings.PROMO_VEO_USD_PER_SECOND, tts=settings.PROMO_TTS_USD_PER_CHAR,
@@ -81,7 +160,7 @@ class Budget:
         self.calls[provider] += 1
         self.costs[provider] += amount
         self.events.append(dict(
-            provider=provider, operation=operation, units=units,
+            provider=provider, operation=operation, units=units, status="reserved",
             rate_usd_per_unit=float(unit_rate), reserved_usd=float(amount),
         ))
 
@@ -104,7 +183,10 @@ class Budget:
             veo_model=settings.PROMO_VEO_MODEL,
             veo_generate_audio=False,
             veo_rate_usd_per_second=veo_rate,
-            veo_seconds_billed=veo_seconds,
+            veo_seconds_billed=0 if not veo_seconds else None,
+            veo_seconds_reserved=veo_seconds,
+            confirmed_billing_usd=None if self.events else 0,
+            infrastructure_usd=None,
             billing_note=(
                 f"Veo cost estimates use PROMO_VEO_USD_PER_SECOND=${veo_rate:.2f}/sec "
                 f"({settings.PROMO_VEO_MODEL}, 1080p, generate_audio=False). "

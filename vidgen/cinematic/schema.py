@@ -56,7 +56,7 @@ class CinematicError(ValueError):
 
 
 class CinematicRequest(BaseModel):
-    company: str = Field(min_length=1, max_length=80)
+    company: str = Field(default="", max_length=80)
     story: str = Field(min_length=20, max_length=2000)
     tone: str = Field(min_length=2, max_length=160)
     duration: int

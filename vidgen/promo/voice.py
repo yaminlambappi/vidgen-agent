@@ -288,6 +288,8 @@ def plan_voice(plan: Storyboard, brief: Brief, budget: Budget, root: Path) -> tu
                 lines = [None] * len(plan.shots)
                 continue
 
+    if budget.enabled:
+        raise ValueError("required Cloud TTS unavailable. Production narration is incomplete")
     for idx in spoken_indices:
         shot = plan.shots[idx]
         lines[idx] = local_line(shot.voiceover, root / f"voice-{idx + 1}.wav",
@@ -324,6 +326,9 @@ def schedule(plan: Storyboard, lines: list[Line | None], seconds: int, bpm: floa
         floor = round(1.5 * FPS) if shot.source == "end_card" else min_shot_frames
         raw_frames.append(max(floor, min(cap, snapped)))
 
+    # Preserve natural speech. Borrow frames from quiet beats before compressing a line.
+    voice_min = [math.ceil((line.words[-1].end / 1.15 + .16) * FPS) if line and line.words else 0
+                 for line in lines]
     # Adjust frame counts to sum to exactly total_frames without breaking any per-shot cap.
     diff = total_frames - sum(raw_frames)
     adjustable = [i for i in range(len(raw_frames)) if i != 0 and plan.shots[i].source != "ken_burns_accent"]
@@ -337,6 +342,8 @@ def schedule(plan: Storyboard, lines: list[Line | None], seconds: int, bpm: floa
                 break
             cap = max_hold_frames
             floor = round(1.5 * FPS) if plan.shots[i].source == "end_card" else min_shot_frames
+            if step < 0:
+                floor = max(floor, voice_min[i])
             candidate = raw_frames[i] + step
             if floor <= candidate <= cap:
                 raw_frames[i] = candidate
@@ -516,6 +523,23 @@ def mix(plan: Storyboard, lines: list[Line | None], windows: list[Window],
         sfx_labels.append(f"[{lbl}]")
         sfx_events.append({"shot_index": idx + 1, "sfx": shot.sfx, "at_sec": round(at, 3), "license": item["license"]})
 
+    # Match a diegetic clock tick with a slower resolving chime at the cut to the card.
+    clock = next((w for shot, w in zip(plan.shots, windows) if "hands race" in shot.visual.lower()
+                  or "ticking clock" in shot.visual.lower()), None)
+    if clock:
+        for n, at in enumerate([clock.start + k * .32 for k in range(int((clock.end-clock.start)/.32))]
+                               + [windows[-1].start]):
+            last = at == windows[-1].start
+            pitch, decay = (660, 5) if last else (1320 if n % 2 else 990, 65)
+            inputs += ["-f", "lavfi", "-i",
+                       f"aevalsrc=0.11*sin(2*PI*{pitch}*t)*exp(-{decay}*t):s=48000:d=1"]
+            lbl = f"tick{n}"
+            filters.append(f"[{input_count}:a]aformat=channel_layouts=stereo,"
+                           f"adelay={round(at*48000)}S:all=1[{lbl}]")
+            input_count += 1
+            sfx_labels.append(f"[{lbl}]")
+            sfx_events.append({"sfx": "chime" if last else "tick", "at_sec": round(at, 3),
+                               "license": "original synthesized audio"})
     if sfx_labels:
         filters.append(
             f"{''.join(sfx_labels)}amix=inputs={len(sfx_labels)}:normalize=0,"

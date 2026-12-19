@@ -631,7 +631,7 @@ class CommercialConcept(BaseModel):
     shots_summary: list[str] = Field(
         description="Brief description of each shot's CONTENT (not camera motion)",
         min_length=6,
-        max_length=12
+        max_length=24
     )
     brand_fit_rationale: str = Field(
         description="Why this concept is authentic to the brand personality and audience",

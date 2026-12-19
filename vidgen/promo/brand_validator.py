@@ -239,7 +239,7 @@ class BrandValidator:
         is_placeholder = (
             file_hash in self.PLACEHOLDER_HASHES.values()
             or any(re.search(pat, name_lower, re.I) for pat in self.PLACEHOLDER_PATTERNS)
-            or re.search(r'clip[-_]\d+', name_lower)
+            # clip-N.mp4 is the internal normalized filename for all supplied clips.
             or re.search(r'video[-_]\d+', name_lower)
         )
         
@@ -257,6 +257,7 @@ class BrandValidator:
         domain = domain_match.group(1) if domain_match else ""
         
         is_placeholder = any([
+            domain.endswith(".example"),
             "example.com" in url_lower,
             "placeholder" in url_lower,
             "yoursite" in url_lower,
@@ -273,6 +274,7 @@ class BrandValidator:
             len(company_tokens) > 0
             and len(domain_tokens) > 0
             and not any(token in domain_tokens for token in company_tokens if len(token) > 2)
+            and "".join(re.findall(r"\w+", company_name.lower())) != domain.split(".")[0]
             and not is_placeholder
         )
         

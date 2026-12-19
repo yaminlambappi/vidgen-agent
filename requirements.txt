@@ -11,6 +11,7 @@ google-cloud-texttospeech==2.37.0
 # Utilities
 python-dotenv==1.2.2
 pillow>=11.3,<13
+numpy>=1.26,<3
 
 # Testing
 pytest==8.3.2

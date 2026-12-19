@@ -203,6 +203,8 @@ def call_with_retry(
             before_attempt()
         try:
             return fn()
+        except AttemptBlocked:
+            raise
         except Exception as exc:
             classification = classify_error(exc)
 

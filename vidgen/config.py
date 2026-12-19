@@ -4,10 +4,6 @@ from dotenv import load_dotenv
 
 load_dotenv(override=False)  # Never override real deployment env vars (e.g. Cloud Run)
 
-try:
-    from google.auth import default as _gauth
-except Exception:
-    _gauth = None
 
 # Output canvases are always 16:9. 2.39:1 is a letterbox inside that canvas.
 RESOLUTIONS = {"1080p": (1920, 1080), "4k": (3840, 2160)}
@@ -22,7 +18,7 @@ class Settings:
     GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     GCS_BUCKET = os.getenv("GCS_BUCKET", "vidgen-media-assets")
 
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-2.5-flash")
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-3.5-flash")
     VEO_MODEL = os.getenv("VEO_MODEL", "veo-3.1-generate-001")
     VEO_RESOLUTION = os.getenv("VEO_RESOLUTION", "1080p")
 
@@ -58,6 +54,8 @@ class Settings:
     MAX_GEMINI_CALLS = int(os.getenv("MAX_GEMINI_CALLS", "12"))
     MAX_VEO_CLIPS = int(os.getenv("MAX_VEO_CLIPS", "8"))
     MAX_IMAGE_CALLS = int(os.getenv("MAX_IMAGE_CALLS", "16"))
+    OWNER_RUN_ID = os.getenv("VIDGEN_OWNER_RUN_ID", "")
+    OWNER_BUDGET_USD = os.getenv("VIDGEN_OWNER_BUDGET_USD", "")
     JOB_BUDGET_USD = os.getenv("JOB_BUDGET_USD", "15")
     # Cinematic mode has its own hard cap. It does not change the promo/ads default above.
     CINEMATIC_JOB_BUDGET_USD = os.getenv("CINEMATIC_JOB_BUDGET_USD", "300")
@@ -73,13 +71,10 @@ class Settings:
     CINEMATIC_IMAGE_GAP_SECONDS = float(os.getenv("CINEMATIC_IMAGE_GAP_SECONDS", "32"))
     CINEMATIC_LYRIA_USD = os.getenv("CINEMATIC_LYRIA_USD", "0.50")
     CINEMATIC_UPSCALE_USD = os.getenv("CINEMATIC_UPSCALE_USD", "0.15")
-    # Vertex AI model identifiers — only use names that exist on the platform.
-    # gemini-2.5-flash: valid Vertex AI Gemini model for text generation.
-    # imagen-3.0-generate-002: valid Vertex AI Imagen 3 model for image generation.
-    # veo-3.1-generate-001: valid Vertex AI Veo 3.1 model for video generation.
-    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-    PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "us-central1")
-    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "imagen-3.0-generate-002")
+    # Defaults checked against the official lifecycle table in docs/autonomous.md.
+    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+    PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "global")
+    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "gemini-3.1-flash-image")
     PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "veo-3.1-generate-001")
     # PROMO_GEMINI_TTS_MODEL is not used for generation; Cloud TTS uses the google-cloud-texttospeech SDK.
     PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "")
@@ -99,7 +94,7 @@ class Settings:
     PROMO_QA_THRESHOLD = float(os.getenv("PROMO_QA_THRESHOLD", "3.5"))
     PROMO_ASSETS = Path(__file__).resolve().parents[1] / "assets"
     PROMO_GEMINI_MAX_USD = os.getenv("PROMO_GEMINI_MAX_USD", "0.15")
-    PROMO_IMAGE_USD = os.getenv("PROMO_IMAGE_USD", "0.10")
+    PROMO_IMAGE_USD = os.getenv("PROMO_IMAGE_USD", "0.15")
     PROMO_VEO_USD_PER_SECOND = os.getenv("PROMO_VEO_USD_PER_SECOND", "0.20")
     PROMO_TTS_USD_PER_CHAR = os.getenv("PROMO_TTS_USD_PER_CHAR", "0.00003")
     VIDGEN_API_KEY = os.getenv("VIDGEN_API_KEY", "")
@@ -139,15 +134,6 @@ class Settings:
         if self.SCIFI_FRAME not in FRAMES:
             raise ValueError(f"SCIFI_FRAME must be one of {FRAMES}")
         return self.SCIFI_FRAME
-
-    def __init__(self):
-        if not self.GOOGLE_CLOUD_PROJECT and _gauth:
-            try:
-                _, proj = _gauth()
-                if proj:
-                    self.GOOGLE_CLOUD_PROJECT = proj
-            except Exception:
-                pass
 
 
 settings = Settings()

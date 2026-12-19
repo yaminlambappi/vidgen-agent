@@ -46,6 +46,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--cta", default="", help="Optional end-card line. Prices and awards are rejected")
     parser.add_argument("--logo", default="", help="Optional logo file. Otherwise the company name is the wordmark")
     parser.add_argument("--out", type=Path, default=Path("out/cinematic"))
+    parser.add_argument("--autonomous", action="store_true", help="Select eligible options, preserving explicit picks")
+    parser.add_argument("--stop-after", choices=["concept", "keyframes", "takes"])
     parser.add_argument("--simulation", action="store_true", help="No paid calls, even if production flags are on")
     parser.add_argument("--budget-usd", type=float, default=None, help="Hard cap. Default is CINEMATIC_JOB_BUDGET_USD (300)")
     parser.add_argument("--concept", type=int, help="Approved concept number")
@@ -56,7 +58,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
     state_path = args.out / "job_state.json"
-    if state_path.is_file() and not args.company:
+    if state_path.is_file() and not args.company and not args.story:
         saved = json.loads(state_path.read_text(encoding="utf-8"))["request"]
         request = {**saved, "budget_usd": args.budget_usd}
         if args.url:
@@ -68,16 +70,17 @@ def main(argv: list[str]) -> int:
         request["voiceover"] = args.voiceover or saved.get("voiceover", False)
         request["letterbox"] = args.letterbox
     else:
-        if not all((args.company, args.story, args.tone, args.duration)):
-            parser.error("--company, --story, --tone, and --duration are required on the first run")
+        if not args.story:
+            parser.error("--story is required on the first run")
         request = {
-            "company": args.company, "story": args.story, "tone": args.tone, "duration": args.duration,
+            "company": args.company or "", "story": args.story, "tone": args.tone or "natural, intimate", "duration": args.duration or 30,
             "url": args.url, "cta": args.cta, "logo": args.logo, "voiceover": args.voiceover,
             "letterbox": args.letterbox, "seed": args.seed, "budget_usd": args.budget_usd,
         }
     try:
         result = generate(
             validate_request(request), args.out, simulation=args.simulation, concept=args.concept,
+            autonomous=args.autonomous, stop_after=args.stop_after,
             keyframes=_picks(args.keyframes), takes=_picks(args.takes),
         )
     except (CinematicError, ValueError, OSError, json.JSONDecodeError) as exc:
