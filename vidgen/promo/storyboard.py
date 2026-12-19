@@ -114,10 +114,10 @@ class Storyboard(BaseModel):
                 raise ValueError("the hook must not start with the brand name")
         for shot in self.shots:
             if shot.source == "client_video":
-                if shot.asset_index is None or shot.asset_index > len(brief.clips):
+                if brief.clips and (shot.asset_index is None or shot.asset_index > len(brief.clips)):
                     raise ValueError(f"{shot.beat} refers to a missing client video clip ({shot.asset_index})")
             elif shot.source in ("image_to_video", "ken_burns_accent"):
-                if shot.asset_index is None or shot.asset_index > len(brief.images):
+                if brief.images and (shot.asset_index is None or shot.asset_index > len(brief.images)):
                     raise ValueError(f"{shot.beat} refers to a missing client photo ({shot.asset_index})")
         return self
 
@@ -248,13 +248,13 @@ def offline_plan(brief: Brief, bpm: float = 92.0) -> Storyboard:
         # Choose client_video or image_to_video (or ken_burns_accent <= 1.0s if image available).
         if technique == "ken_burns_accent" and has_images and dur <= MAX_KEN_BURNS_ACCENT_SECONDS:
             source: Source = "ken_burns_accent"
-            asset_index = (idx % len(brief.images)) + 1
+            asset_index = (idx % len(brief.images)) + 1 if brief.images else 1
         elif has_clips and (not has_images or idx % 2 == 0):
             source = "client_video"
             asset_index = (idx % len(brief.clips)) + 1
         else:
             source = "image_to_video"
-            asset_index = (idx % len(brief.images)) + 1
+            asset_index = (idx % len(brief.images)) + 1 if brief.images else 1
             if technique == "ken_burns_accent":
                 technique = "punch_in"
 

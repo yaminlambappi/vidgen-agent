@@ -131,24 +131,44 @@ def end_card(brief: Brief, assets: Assets, size: tuple[int, int], dest: Path) ->
     left, top, right, bottom = safe_margins(size)
     width, height = w - left - right, h - top - bottom
     unit, center = min(w, h), left + width // 2
-    palette = brief.brand_colors
+    palette = brief.brand_colors if brief.brand_colors else None
+    primary_color = palette.primary if palette else "#0a1628"
+    secondary_color = palette.secondary if palette else "#1a4a8a"
+    accent_color = palette.accent if palette else "#00d4ff"
+    
+    class FakePalette:
+        primary = primary_color
+        secondary = secondary_color
+        accent = accent_color
+    palette = FakePalette()
+
     image = Image.new("RGBA", size, palette.primary)
     draw = ImageDraw.Draw(image)
     draw.polygon([(int(w * .74), 0), (w, 0), (w, h), (int(w * .90), h)], fill=palette.secondary)
     draw.polygon([(0, int(h * .88)), (int(w * .38), h), (0, h)], fill=palette.secondary)
     draw.rectangle((left, int(top * .83), left + round(unit * .06), int(top * .83) + max(4, unit // 220)),
                    fill=palette.accent)
-    with Image.open(assets.logo) as source:
-        logo = source.convert("RGBA")
-        logo.thumbnail((round(width * .56), round(height * .24)), Image.Resampling.LANCZOS)
-        tile_width = logo.width + round(unit * .09)
-        tile_height = logo.height + round(unit * .05)
+    if assets.logo:
+        with Image.open(assets.logo) as source:
+            logo = source.convert("RGBA")
+            logo.thumbnail((round(width * .56), round(height * .24)), Image.Resampling.LANCZOS)
+            tile_width = logo.width + round(unit * .09)
+            tile_height = logo.height + round(unit * .05)
+            y = top + round(height * .12)
+            draw.rounded_rectangle((center - tile_width // 2, y, center + tile_width // 2, y + tile_height),
+                                   radius=unit // 40, fill="white")
+            image.alpha_composite(logo, (center - logo.width // 2, y + (tile_height - logo.height) // 2))
+    else:
         y = top + round(height * .12)
+        font_logo = ImageFont.truetype(str(settings.PROMO_ASSETS / "fonts" / "Inter-Bold.otf"), round(unit * .08))
+        bbox = draw.textbbox((0, 0), brief.business_name, font=font_logo)
+        tile_width = bbox[2] - bbox[0] + round(unit * .09)
+        tile_height = bbox[3] - bbox[1] + round(unit * .05)
         draw.rounded_rectangle((center - tile_width // 2, y, center + tile_width // 2, y + tile_height),
                                radius=unit // 40, fill="white")
-        image.alpha_composite(logo, (center - logo.width // 2, y + (tile_height - logo.height) // 2))
+        draw.text((center - (bbox[2] - bbox[0]) // 2, y + round(unit * .025)), brief.business_name, fill=palette.primary, font=font_logo)
+    
     draw = ImageDraw.Draw(image)
-    # Do NOT draw brief.business_name again: the logo already carries the brand identity.
     y = top + round(height * .46)
     card_w = round(width * .90)
     card_h = round(height * .19)
@@ -156,18 +176,24 @@ def end_card(brief: Brief, assets: Assets, size: tuple[int, int], dest: Path) ->
                            radius=unit // 50, fill=palette.accent)
     _label(draw, brief.cta_text, (center, y + round(card_h * .23)), round(card_w * .89), round(card_h * .65),
            round(unit * .054), ink(palette.accent), center=True)
-    contact = "  •  ".join(filter(None, (brief.cta_url, brief.cta_phone)))
-    _label(draw, contact, (center, top + round(height * .72)), width, round(height * .16),
-           round(unit * .034), ink(palette.primary), center=True)
-    image.convert("RGB").save(dest)
-
+    _label(draw, brief.cta_url or brief.cta_phone or "", (center, y + round(card_h * .75)), round(card_w * .70), round(card_h * .40),
+           round(unit * .036), ink(palette.accent), center=True)
+    if not dest.parent.is_dir():
+        dest.parent.mkdir(parents=True)
+    image.convert("RGB").save(dest, quality=92, subsampling=1)
 
 def headline_overlay(brief: Brief, shot: Shot, size: tuple[int, int], dest: Path) -> None:
     w, h = size
     left, top, right, bottom = safe_margins(size)
     unit = min(w, h)
     width = w - left - right
-    palette = brief.brand_colors
+    palette = brief.brand_colors if brief.brand_colors else None
+    primary_color = palette.primary if palette else "#0a1628"
+    accent_color = palette.accent if palette else "#00d4ff"
+    class FakePalette:
+        primary = primary_color
+        accent = accent_color
+    palette = FakePalette()
     image = Image.new("RGBA", size)
     draw = ImageDraw.Draw(image)
     edge = round(unit * .007)
@@ -306,6 +332,20 @@ def _still_ken_burns_accent(src: Path, motion: str, size: tuple[int, int], frame
     t = f"on/{max(1, frames - 1)}"
     zoom = f"1.02+0.22*{t}" if motion != "pull_back" else f"1.24-0.22*{t}"
     return ["-i", str(prepped)], f"zoompan=z='{zoom}':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':d={frames}:s={w}x{h}:fps={FPS},setsar=1"
+
+
+def source_window(picture, shot, window):
+    if not picture.video:
+        return None
+    duration = probe(str(picture.video))["video_duration"]
+    seconds = window.frames / FPS
+    first = 0.0
+    if shot.edit_technique in ("trim", "match_cut", "fallback_crop") and duration > seconds + .6:
+        first = min(duration - seconds - .15, .30 * (((picture.crop_variant or shot.crop_variant) % 3) + 1))
+    used = seconds
+    if shot.edit_technique == "speed_ramp" and duration >= seconds * 1.25:
+        used = seconds * (.45 + (1 - .45 * .75) / .96)
+    return {"in": first, "out": min(duration, first + used)}
 
 
 def render_shot(picture: Picture, shot: Shot, window: Window, brief: Brief, assets: Assets,

@@ -1,11 +1,19 @@
 """Paid-editor promo pipeline: animatic approval gate, Veo I2V / client footage, motion QA, and quality bar."""
 from __future__ import annotations
 
+from google.genai import types
 import hashlib
 import json
+
 import logging
 import math
 import shutil
+import sys
+from typing import Any
+
+from vidgen.utils.retry import call_with_retry
+from vidgen.utils.evidence import digest, export_evidence, write_json, subject_motion
+from .direction import direct
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,7 +33,7 @@ from .qa import QualityBarError, Rubric, evaluate_quality_bar, motion_quality_ch
 from .storyboard import Storyboard, offline_plan
 from .voice import FPS, captions, choose_music, loudness, mix, plan_voice, schedule, write_srt
 
-PIPELINE_VERSION = "promo-2"
+PIPELINE_VERSION = "promo-3"
 log = logging.getLogger(__name__)
 
 
@@ -57,6 +65,7 @@ class Cache:
 @dataclass
 class ReviewLog:
     selected: str
+    window: dict | None = None
     notes: list[str] = field(default_factory=list)
     grades: list[tuple[str, Rubric]] = field(default_factory=list)
     renditions: dict[str, str] = field(default_factory=dict)
@@ -77,9 +86,10 @@ def _cache_key(brief: Brief, assets: Assets) -> str:
 def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root: Path, bpm: float,
           brand_context: dict | None = None,
           creative_concept: Any | None = None,
-          visual_plan: Any | None = None):
+          visual_plan: Any | None = None,
+          disable_cache: bool = False):
     dest = root / "storyboard-cache.json"
-    if cache.fetch("storyboard.json", dest):
+    if not disable_cache and cache.fetch("storyboard.json", dest):
         try:
             return Storyboard.model_validate_json(dest.read_text()).for_brief(brief), "cache"
         except ValueError:
@@ -97,21 +107,8 @@ def _plan(brief: Brief, assets: Assets, cache: Cache, cloud: Cloud | None, root:
             cache.save("storyboard.json", dest)
             return plan, "gemini"
         except Exception as exc:
-            # Log FULL exception details for debugging
-            log.error(f"Gemini storyboard failed: {exc}", exc_info=True)
-            
-            # In production mode, allow fallback to offline storyboard
-            # Only after exhausting Gemini retries
-            log.warning("Gemini storyboard failed after retries")
-            if settings.FILM_MODE != "production":
-                log.warning("Simulation mode: using offline fallback")
-            else:
-                log.error(f"Production mode: Gemini storyboard validation failed: {exc}")
-                # In production, FAIL - require valid Gemini storyboard
-                raise RuntimeError(
-                    f"Gemini storyboard validation failed in production mode after {max_generation_attempts} attempts"
-                ) from exc
-    
+            raise RuntimeError("Gemini storyboard failed after bounded retries") from exc
+
     return offline_plan(brief, bpm=bpm), "local"
 
 
@@ -169,24 +166,33 @@ def _frames(path: Path, root: Path, index: int) -> list[Path]:
 
 
 def _initial_pictures(plan: Storyboard, brief: Brief, assets: Assets, root: Path) -> tuple[dict[int, compositor.Picture], dict[int, ReviewLog]]:
-    """Build keyframe/still assignments from client media only (no code-drawn illustrations)."""
     pictures: dict[int, compositor.Picture] = {}
     records: dict[int, ReviewLog] = {}
     end_preview = root / "end-card.jpg"
-    compositor.end_card(brief, assets, CANVASES[brief.aspect_ratios[0]], end_preview)
+    
+    # We create a dummy image to serve as a placeholder for missing assets
+    from PIL import Image
+    dummy_path = root / "dummy_placeholder.jpg"
+    if not dummy_path.exists():
+        Image.new("RGB", (720, 720), (128, 128, 128)).save(dummy_path)
+    
+    try:
+        compositor.end_card(brief, assets, CANVASES[brief.aspect_ratios[0]], end_preview)
+    except Exception as e:
+        Image.new("RGB", CANVASES[brief.aspect_ratios[0]], (0, 0, 0)).save(end_preview)
 
     for i, shot in enumerate(plan.shots, 1):
         if shot.source == "end_card":
             pic = compositor.Picture(end_preview, "end_card")
         elif shot.source == "client_video":
             idx = (shot.asset_index or 1) - 1
-            pic = compositor.Picture(assets.posters[idx], "client_video", assets.clips[idx], crop_variant=shot.crop_variant)
-        elif shot.source == "ken_burns_accent":
+            poster = assets.posters[idx] if idx < len(assets.posters) else dummy_path
+            clip = assets.clips[idx] if idx < len(assets.clips) else dummy_path
+            pic = compositor.Picture(poster, "client_video", clip, crop_variant=shot.crop_variant)
+        else:
             idx = (shot.asset_index or 1) - 1
-            pic = compositor.Picture(assets.images[idx], "ken_burns_accent", crop_variant=shot.crop_variant)
-        else:  # image_to_video
-            idx = (shot.asset_index or 1) - 1
-            pic = compositor.Picture(assets.images[idx], "image_to_video", crop_variant=shot.crop_variant)
+            img = assets.images[idx] if idx < len(assets.images) else dummy_path
+            pic = compositor.Picture(img, shot.source, crop_variant=shot.crop_variant)
         pictures[i] = pic
         records[i] = ReviewLog(pic.source)
     return pictures, records
@@ -390,7 +396,6 @@ def _populate_clips(
 
     corrections: dict[int, str] = {}
     pending = set(targets)
-    last_take: dict[int, Path] = {}
     for attempt in range(3):
         takes, review_frames = {}, {}
         for i in sorted(pending):
@@ -405,13 +410,12 @@ def _populate_clips(
             try:
                 if not cached:
                     cloud.take(effective_shot, i, pic.still, video, remote, aspect, 4, attempt, corrections.get(i, ""))
-                last_take[i] = video
                 check = motion_quality_check(video)
                 if not check["passed"]:
                     corrections[i] = ", ".join(check["faults"])
                     records[i].notes.append(f"take {attempt + 1} failed motion check: {corrections[i]}")
                     continue
-                review_frames[i] = _frames(video, root, i)
+                review_frames[i] = [video] if isinstance(cloud, Cloud) else _frames(video, root, i)
                 takes[i] = (video, cached)
             except BudgetExhausted as exc:
                 records[i].notes.append(str(exc))
@@ -422,7 +426,7 @@ def _populate_clips(
         grades = _scores(cloud, review_frames, brief, f"video take {attempt + 1}", records)
         for i, (video, cached) in takes.items():
             grade = grades.get(i)
-            if grade is None or grade.passes(threshold):
+            if grade is not None and grade.passes(threshold):
                 pictures[i] = compositor.Picture(pictures[i].still, "image_to_video", video,
                                                  crop_variant=plan.shots[i - 1].crop_variant)
                 if not cached:
@@ -430,7 +434,7 @@ def _populate_clips(
                     cache.save(f"take-{i}-{effective_motion}.mp4", video)
                 pending.discard(i)
             else:
-                corrections[i] = grade.notes(threshold)
+                corrections[i] = grade.notes(threshold) if grade else "required review unavailable"
                 records[i].notes.append(f"take {attempt + 1} rejected by visual review")
         if not pending:
             break
@@ -462,21 +466,28 @@ def _populate_clips(
 
     # Fallback for any shot whose Veo retries still failed or had no Veo clip within cap.
     unfilled = pending | {i for i in i2v_shots if pictures[i].video is None}
-    valid_takes = [p.video for p in pictures.values() if p.video is not None]
     for i in sorted(unfilled):
-        shot = plan.shots[i - 1]
         pic = pictures[i]
-        alt_variant = (shot.crop_variant + 2) % 6
-        fallback_video = last_take.get(i) or (valid_takes[0] if valid_takes else None)
-        if fallback_video is None:
-            fallback_video = root / f"fallback-i2v-{i}.mp4"
-            compositor.simulate_i2v_clip(pic.still, shot.motion, primary_size, 4.0, root, fallback_video, variant=alt_variant)
-        pictures[i] = compositor.Picture(pic.still, "fallback", fallback_video,
-                                         reason="fallback_crop", crop_variant=alt_variant)
+        alt_variant = (plan.shots[i-1].crop_variant + 2) % 6
+        # A diagnostic placeholder carries no video and cannot be composited.
+        pictures[i] = compositor.Picture(pic.still, "fallback", None, reason="rejected", crop_variant=alt_variant)
         records[i].selected = "fallback"
-        records[i].notes.append("fell back to a different crop of the source clip after retries")
+        records[i].notes.append("fallback blocked after retries. No accepted moving source")
 
     return pictures, records
+
+
+def require_eligible(pictures):
+    used = set()
+    for i, pic in pictures.items():
+        if pic.source == "end_card":
+            continue
+        if pic.source not in ("image_to_video", "client_video") or not pic.video or pic.reason:
+            raise QualityBarError(f"shot {i} lacks an approved moving take")
+        key = digest(pic.video)
+        if key in used:
+            raise QualityBarError(f"shot {i} duplicates a previous take")
+        used.add(key)
 
 
 def _copy_to_out(src: Path, dest: Path) -> None:
@@ -533,12 +544,31 @@ def generate(
     stop_for_approval: bool = False,
     max_veo_clips: int | None = None,
     publish_prefix: str | None = None,
+    disable_cache: bool = False,
+    resume: bool = False,
+    autonomous: bool = False,
 ) -> dict:
     """Render a paid-editor promo.
 
     In production (real=True), stops after generating keyframes + low-res animatic + voice_options/
     until approved=True, guaranteeing zero Veo calls before preview approval.
     """
+    import time
+    _start_time = time.time()
+    
+    def log_timing(stage: str):
+        elapsed = time.time() - _start_time
+        msg = f"[TIMING] {stage}: {elapsed:.2f}s since start"
+        log.info(msg)
+        print(msg, file=sys.stderr, flush=True)  # Force stdout flush
+    
+    simulation = simulation or brief.simulation
+    autonomous = autonomous or brief.autonomous
+    stop_for_approval = stop_for_approval or brief.stop_for_approval
+    if simulation and any(v.startswith("gs://") for v in (brief.logo, *brief.images, *brief.clips)):
+        raise ValueError("explicit simulation requires local or inline assets")
+    log_timing("Pipeline start")
+    
     log.info("=" * 80)
     log.info(f"STARTING PROMO PIPELINE v{PIPELINE_VERSION}")
     log.info(f"Mode: {'PRODUCTION' if settings.is_production and not simulation else 'SIMULATION'}")
@@ -546,11 +576,20 @@ def generate(
     log.info(f"Output: {out}")
     log.info("=" * 80)
     
+    log_timing("After imports and logging setup")
+    
     real = settings.is_production and not simulation
     effective_veo_cap = settings.MAX_VEO_CLIPS if max_veo_clips is None else int(max_veo_clips)
-    budget = Budget(real, max_veo_clips=effective_veo_cap)
+    # With production flags but no owner grant the manual preview stays entirely local.
+    if real and not (settings.OWNER_RUN_ID and settings.OWNER_BUDGET_USD):
+        if approved or autonomous:
+            raise BudgetExhausted("missing owner grant and budget")
+        stop_for_approval, real = True, False
+    limit = min(float(settings.JOB_BUDGET_USD), brief.budget_usd or float("inf"))
+    budget = Budget(real, max_veo_clips=effective_veo_cap, budget_usd=limit)
     
     log.info(f"Budget: real={real}, max_veo_clips={effective_veo_cap}")
+    log_timing("Budget initialized")
     
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -569,25 +608,84 @@ def generate(
             except Exception as exc:
                 notes.append(f"Cloud Storage unavailable ({type(exc).__name__})")
         if real:
+            budget.bind_owner(storage)
             try:
                 cloud = Cloud(budget, storage)
+                log_timing("Cloud client (Gemini/Veo) initialized")
             except Exception as exc:
-                notes.append(f"AI providers unavailable ({type(exc).__name__})")
+                raise RuntimeError("production provider unavailable") from exc
+
+        if brief.story and not brief.business_name:
+            if cloud:
+                log.info(f"Expanding story into brief: {brief.story}")
+                prompt = (f"The user provided a short story/topic: '{brief.story}'\n"
+                          "Expand this into a structured 15s commercial brief.\n"
+                          "Provide: business_name, product_or_service, offer, target_audience, tone, cta_text.\n"
+                          "Return JSON only.")
+                
+                try:
+                    response = call_with_retry(
+                        lambda: cloud.client.models.generate_content(
+                            model=settings.PROMO_GEMINI_MODEL,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(response_mime_type="application/json")
+                        ),
+                        "gemini", settings.PROMO_GEMINI_MODEL, "expand_brief", max_attempts=2,
+                        before_attempt=lambda: budget.reserve("gemini", "expand_brief")
+                    )
+                    import json
+
+                    expanded = json.loads(response.text)
+                    brief_dict = brief.model_dump()
+                    brief_dict.update({k: v for k, v in expanded.items() if k in brief_dict and v})
+                    brief = Brief.model_validate(brief_dict)
+                    log.info(f"Expanded brief: {brief.business_name}")
+                except Exception as e:
+                    log.warning(f"Failed to expand brief: {e}")
+            else:
+                log.info("Simulation mode: using dummy brief fields for story.")
+                brief_dict = brief.model_dump()
+                brief_dict.update({
+                    "business_name": "Simulated Brand",
+                    "product_or_service": "Simulated Product",
+                    "offer": "Simulated Offer",
+                    "target_audience": "Simulated Audience",
+                    "tone": "Simulated Tone",
+                    "cta_text": "Simulated CTA"
+                })
+                brief = Brief.model_validate(brief_dict)
 
         assets = prepare_assets(brief, root, base_dir, storage)
         cache_key = _cache_key(brief, assets)
-        cache = Cache(storage if real else None, cache_key)
+        mode = "production" if real else "simulation"
+        state_path = out / "job_state.json"
+        run_key = f"{mode}/{cache_key}/{autonomous}"
+        if resume:
+            state = json.loads(state_path.read_text())
+            if state["key"] != run_key:
+                raise ValueError("inputs, mode or configuration changed. Use a fresh output directory")
+            if state["status"] == "verified_export" and all(
+                (out / name).is_file() and digest(out / name) == sha for name, sha in state["files"].items()
+            ):
+                return {"status": "resumed", "mode": mode, "files": {k: str(out / k) for k in state["files"]},
+                        "quality_report": json.loads((out / "quality_report.json").read_text()),
+                        "cost_report": json.loads((out / "cost_report.json").read_text())}
+        elif autonomous and (state_path.exists() or any(out.glob("final_*.mp4"))):
+            raise ValueError("use --resume or a fresh output directory")
+        state = {"key": run_key, "status": "planning", "mode": mode, "autonomous": autonomous}
+        write_json(state_path, state)
+        cache = Cache(storage if real and not disable_cache else None, cache_key)
         track = choose_music(brief.tone)
 
         # === PHASE 1: BRAND VALIDATION ===
         # Validate brand assets BEFORE any paid generation
         from vidgen.promo.brand_validator import BrandValidator, BrandValidationError
         
-        validator = BrandValidator(strict=(settings.FILM_MODE == "production"))
+        validator = BrandValidator(strict=(real))
         
         # For filename validation, use original paths from brief (before normalization)
         # Normalized paths are always logo.png, image-N.jpg, clip-N.mp4
-        original_logo_path = Path(brief.logo).name if brief.logo else None
+        original_logo_path = "inline" if brief.logo.startswith("data:") else Path(brief.logo).name
         
         validation = validator.validate(
             company_name=brief.business_name,
@@ -596,11 +694,11 @@ def generate(
             image_paths=list(assets.images),
             video_paths=list(assets.clips),
             cta_url=brief.cta_url if hasattr(brief, 'cta_url') else None,
-            production_mode=(settings.FILM_MODE == "production"),
+            production_mode=(real),
         )
         
         if not validation.passed:
-            if settings.FILM_MODE == "production":
+            if real:
                 log.error(f"Brand validation failed: {validation.failures}")
                 raise BrandValidationError(validation)
             else:
@@ -622,6 +720,9 @@ def generate(
             from vidgen.cinematic.intelligence import BrandAnalyst
             brief_dict = {
                 "business_name": brief.business_name,
+                "cta_text": brief.cta_text,
+                "cta_url": brief.cta_url,
+                "cta_phone": brief.cta_phone,
                 "product_or_service": brief.product_or_service,
                 "offer": brief.offer,
                 "target_audience": brief.target_audience,
@@ -639,6 +740,8 @@ def generate(
         from vidgen.promo.creative_intel import CommercialCreativeDirector, VisualDeveloper
         from vidgen.cinematic.intelligence.models import BrandProfile, CommercialConcept, VisualDevelopment
         
+        concept_set = None
+        brand_profile = None
         selected_concept: CommercialConcept | None = None
         visual_plan: VisualDevelopment | None = None
         
@@ -659,6 +762,9 @@ def generate(
                     num_concepts=3,
                 )
                 
+                if brief.concept_id:
+                    concept_set.selected_index = brief.concept_id - 1
+                    concept_set.selection_rationale = "Locked by the caller"
                 selected_concept = concept_set.selected_concept
                 notes.append(f"Creative Director selected: '{selected_concept.title}' (score: {concept_set.selected_score.total_score}/70)")
                 
@@ -679,7 +785,9 @@ def generate(
             else:
                 notes.append("Skipping Creative Director (no brand profile)")
         except Exception as exc:
-            log.warning(f"Creative intelligence failed: {exc}", exc_info=True)
+            if real or autonomous:
+                raise
+            log.warning("Creative intelligence unavailable", exc_info=True)
             notes.append(f"Creative intelligence unavailable ({type(exc).__name__})")
             selected_concept = None
             visual_plan = None
@@ -690,12 +798,27 @@ def generate(
             brand_context=brand_profile_data or None,
             creative_concept=selected_concept,
             visual_plan=visual_plan,
+            disable_cache=disable_cache,
         )
+        
+        if autonomous:
+            if not concept_set:
+                raise ValueError("no validated concept available")
+            plan = direct(plan, brief, concept_set.selected_index + 1, local=not real)
+        # Save any repairs that were applied
+        from vidgen.utils.gemini_schema import get_repairs_log
+        repairs = get_repairs_log()
+        if repairs:
+            _json(root / "plan_repairs.json", repairs)
+            log.info(f"Logged {len(repairs)} structural repairs to plan_repairs.json")
+        
         plan_key = hashlib.sha256(plan.model_dump_json().encode()).hexdigest()[:24]
         cache = Cache(cache.storage, f"{cache_key}/{plan_key}")
 
         lines, voice_options = plan_voice(plan, brief, budget, root)
         windows = schedule(plan, lines, brief.duration, track["bpm"])
+        if autonomous and any(w.speed > 1.18 for w in windows):
+            raise ValueError("narration cannot fit this edit at intelligible speed")
         cues = captions(plan, lines, windows)
         voice_sources = [line.source if line is not None else "none" for line in lines]
         write_srt(cues, root / "captions.srt")
@@ -709,7 +832,7 @@ def generate(
         # === PHASE 5: IMAGEN KEYFRAME GENERATION ===
         # Generate unique keyframes for each shot using VisualDeveloper prompts
         # This replaces placeholder/repeated client images with narrative-specific scenes
-        if cloud and visual_plan and hasattr(visual_plan, 'shots'):
+        if cloud and not autonomous and visual_plan and hasattr(visual_plan, 'shots'):
             imagen_generated = 0
             for i, shot in enumerate(plan.shots, 1):
                 # Only generate for image_to_video and ken_burns shots (not end_card or client_video)
@@ -759,7 +882,9 @@ def generate(
         spent_so_far = float(budget.total)
         remaining_budget_usd = float(budget.limit) - spent_so_far
         veo_rate = float(settings.PROMO_VEO_USD_PER_SECOND)
-        max_clips_by_budget = int(remaining_budget_usd / (4 * veo_rate)) if veo_rate > 0 else 0
+        holdback = round((6 + math.ceil(len(plan.shots)/4)) * float(settings.PROMO_GEMINI_MAX_USD)
+                         + 4 * veo_rate, 4) if real else 0
+        max_clips_by_budget = max(0, int((remaining_budget_usd - holdback) / (4 * veo_rate))) if veo_rate > 0 else 0
         effective_veo_cap_dynamic = min(effective_veo_cap, max_clips_by_budget)
         
         if effective_veo_cap_dynamic < effective_veo_cap:
@@ -796,12 +921,18 @@ def generate(
             "clip_seconds": 4,
             "usd_per_second": veo_rate,
             "estimated_veo_usd": round(len(veo_targets) * 4 * veo_rate, 2),
+            "reserved_review_and_repair_room_usd": holdback,
             "clips": veo_clips_schedule,
         }
 
         # Write plan & cost report for preview review.
         _json(root / "plan.json", {
             "pipeline_version": PIPELINE_VERSION,
+            "concept_id": concept_set.selected_index + 1 if concept_set else None,
+            "concepts": concept_set.model_dump() if concept_set else None,
+            "decision_source": "locked" if brief.concept_id else "automatic" if autonomous else "manual workflow",
+            "assets": validation.asset_hashes,
+            "claims": {"offer": brief.offer, "product": brief.product_or_service, "source": "brief"},
             "source": plan_source,
             "duration": brief.duration,
             "voiceover_enabled": brief.uses_voiceover,
@@ -838,7 +969,9 @@ def generate(
                 delivered_voice_options[rel] = str(out / rel)
 
         # APPROVAL GATE: Never run any Veo call until keyframe/animatic preview is approved.
-        if (real and not approved) or stop_for_approval:
+        if (real and not approved and not autonomous) or stop_for_approval:
+            state["status"] = "awaiting_approval"
+            write_json(state_path, state)
             preview_files = ["contact_sheet.jpg", "animatic.mp4", "captions.srt", "plan.json", "cost_report.json"]
             for name in preview_files:
                 _copy_to_out(root / name, out / name)
@@ -852,12 +985,35 @@ def generate(
                 "cost_report": budget.report(),
             }
 
+        state["status"] = "producing"
+        write_json(state_path, state)
+        if real:
+            refs = {i: [p.still] for i, p in pictures.items() if p.source != "end_card"}
+            grades = _scores(cloud, refs, brief, "keyframes", records)
+            if any(i not in grades or not grades[i].passes(settings.PROMO_QA_THRESHOLD) for i in refs):
+                raise QualityBarError("required reference review missing or failed")
+            if len(veo_targets) < veo_plan["i2v_shot_count"] or any(s.source == "ken_burns_accent" for s in plan.shots):
+                raise QualityBarError("insufficient distinct moving coverage. Replan before Veo")
         # Populate clips (Veo I2V in approved production, motion-rich placeholders in simulation).
         pictures, records = _populate_clips(
             plan, pictures, records, brief, assets, root, cache, cloud, windows,
-            real=real, max_veo_clips=effective_veo_cap,
+            real=real, max_veo_clips=effective_veo_cap_dynamic,
         )
 
+        if real:
+            require_eligible(pictures)
+            sequences = {i: [pic.video] for i, pic in pictures.items() if pic.video}
+            for i, (path,) in sequences.items():
+                result = subject_motion(path)
+                records[i].notes.append(f"Motion after camera compensation: {result}")
+                if not result["passed"]:
+                    raise QualityBarError(f"shot {i} lacks independently moving content")
+            # One ordered multimodal pass includes adjacent clips, independently of planner scores.
+            for offset in range(0, len(sequences), 4):
+                batch = dict(list(sequences.items())[max(0, offset - 1):offset + 4])
+                grades = _scores(cloud, batch, brief, "sequence continuity", records)
+                if any(i not in grades or not grades[i].passes(settings.PROMO_QA_THRESHOLD) for i in batch):
+                    raise QualityBarError("sequence review missing or critical")
         # Render all requested aspect ratios and collect per-shot motion metrics on the primary ratio.
         checks: dict[str, list[str]] = {}
         filenames: list[str] = []
@@ -878,10 +1034,14 @@ def generate(
                 used_source = picture.source
                 try:
                     compositor.render_shot(picture, shot, window, brief, assets, size, work, path)
+                    if ratio_idx == 0:
+                        records[i].window = compositor.source_window(picture, shot, window)
                     mcheck = motion_quality_check(path)
                     if not mcheck["passed"]:
                         raise ValueError(", ".join(mcheck["faults"]))
                 except (OSError, RuntimeError, ValueError) as exc:
+                    if real:
+                        raise QualityBarError(f"shot {i} failed after composition: {exc}") from exc
                     # Fallback to a different crop of the same source clip (never a static slideshow).
                     records[i].notes.append(f"{ratio} shot {i} fallback crop ({exc})")
                     alt_variant = (picture.crop_variant + 2) % 6
@@ -931,8 +1091,36 @@ def generate(
             audio_stats=audio_stats,
             text_overlap_violations=text_overlap_violations,
             end_card_repeats_brand=end_card_repeats_brand,
-            sfx_count=len(sfx_events),
+            sfx_count=len(sfx_events), narrated=brief.uses_voiceover,
         )
+        if brief.uses_voiceover:
+            from .qa import voice_evidence
+            speech = voice_evidence(primary_video, lines, windows)
+            quality_report["speech"] = speech
+            if not speech or not all(row["passed"] for row in speech):
+                quality_report["failures"].append("missing, rushed or misaligned narration")
+        timeline = []
+        for i, (shot, w) in enumerate(zip(plan.shots, windows), 1):
+            pic = pictures[i]
+            source = pic.video or pic.still
+            info = probe(str(source)) if pic.video else {}
+            timeline.append({"first": w.first, "end": w.first + w.frames, "shot": i,
+                             "source": pic.source, "asset_index": shot.asset_index, "take": source.name,
+                             "source_sha256": digest(source), "resolution": [info.get("width"), info.get("height")],
+                             "source_seconds": info.get("video_duration"), "source_range": records[i].window,
+                             "overlay": shot.headline or shot.text_layer, "action": shot.visual,
+                             "notes": records[i].notes, "origin": mode, "motion_model": settings.PROMO_VEO_MODEL
+                             if real and pic.source == "image_to_video" else None})
+        evidence = {}
+        for ratio, name in zip(brief.aspect_ratios, filenames.copy()):
+            sheet = f"decoded_{ratio.replace(':','x')}.jpg"
+            evidence[ratio] = export_evidence(root / name, timeline, brief.duration * FPS, root / sheet)
+            filenames.append(sheet)
+            quality_report["failures"].extend(checks[ratio] + evidence[ratio]["failures"])
+        quality_report["passed"] = not quality_report["failures"]
+        quality_report.update(mode=mode, creative_review="unverified", release_eligible=False)
+        _json(root / "timeline.json", evidence)
+        filenames.append("timeline.json")
         _json(root / "quality_report.json", quality_report)
 
         # === PHASE 6: COMMERCIAL QUALITY EVALUATION ===
@@ -949,7 +1137,7 @@ def generate(
                     brand_profile=brand_profile,
                     concept=selected_concept,
                     visual_plan=visual_plan,
-                    keyframes=None,  # Could pass generated keyframes if saved
+                    keyframes=[assets.logo],
                 )
                 
                 _json(root / "commercial_evaluation.json", {
@@ -986,12 +1174,16 @@ def generate(
             "plan.json", "cost_report.json", "quality_report.json", "qa_report.md",
         ]
         
+        if real:
+            quality_report["creative_review"] = "passed" if commercial_evaluation and commercial_evaluation.passed else "unverified"
+            quality_report["release_eligible"] = quality_report["passed"] and quality_report["creative_review"] == "passed"
+            _json(root / "quality_report.json", quality_report)
         # Add commercial evaluation to deliverables if it exists
         if commercial_evaluation:
             filenames.append("commercial_evaluation.json")
         
         uploaded = {}
-        if publish_prefix and storage:
+        if publish_prefix and storage and (not real or quality_report["release_eligible"]):
             for name in filenames:
                 try:
                     uploaded[name] = storage.upload(str(root / name), f"{publish_prefix}/{name}")
@@ -1015,7 +1207,12 @@ def generate(
         if not quality_report["passed"]:
             raise QualityBarError("Quality bar failed: " + "; ".join(quality_report["failures"]))
 
-        status = "completed_with_warnings" if notes or any(checks.values()) or (publish_prefix and len(uploaded) != len(filenames)) else "completed"
+        if real and not quality_report["release_eligible"]:
+            raise QualityBarError("required production review failed or unavailable")
+        state.update(status="verified_export", release_eligible=quality_report["release_eligible"],
+                     files={name: digest(out / name) for name in filenames})
+        write_json(state_path, state)
+        status = "completed_with_warnings" if (real and notes) or any(checks.values()) or (publish_prefix and len(uploaded) != len(filenames)) else "completed"
         return {
             "status": status,
             "mode": "production" if real else "simulation",

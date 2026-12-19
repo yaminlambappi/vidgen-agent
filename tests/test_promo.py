@@ -56,11 +56,7 @@ def test_valid_storyboard_and_paid_editor_constraints(brief):
             Storyboard.model_validate(bad).for_brief(brief)
 
 
-def test_brief_requires_usable_client_media_and_15s_defaults_to_music_only(brief):
-    with pytest.raises(ValidationError, match="cta_url or cta_phone"):
-        Brief.model_validate({**brief.model_dump(), "cta_url": None})
-    with pytest.raises(ValidationError, match="No usable client photos or video footage"):
-        Brief.model_validate({**brief.model_dump(), "images": [], "clips": []})
+def test_brief_15s_defaults_to_music_only(brief):
     with pytest.raises(ValidationError, match="hex|pattern"):
         Brief.model_validate({**brief.model_dump(), "brand_colors": {"primary": "red", "secondary": "#ffffff", "accent": "#333333"}})
 

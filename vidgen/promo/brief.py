@@ -40,21 +40,29 @@ class BrandColors(BaseModel):
 class Brief(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    business_name: Annotated[Text, Field(max_length=64)]
-    product_or_service: Annotated[Text, Field(max_length=100)]
-    offer: Text
-    target_audience: Text
-    tone: Annotated[Text, Field(max_length=48)]
-    cta_text: Annotated[Text, Field(max_length=50)]
+    story: str = ""
+    business_name: Annotated[Text, Field(max_length=64)] = ""
+    product_or_service: Annotated[Text, Field(max_length=100)] = ""
+    offer: Text = ""
+    target_audience: Text = ""
+    tone: Annotated[Text, Field(max_length=48)] = ""
+    cta_text: Annotated[Text, Field(max_length=50)] = ""
     cta_url: Annotated[Text, Field(max_length=96)] | None = None
     cta_phone: Annotated[Text, Field(max_length=32)] | None = None
-    brand_colors: BrandColors
-    logo: str = Field(min_length=1)
+    brand_colors: BrandColors | None = None
+    logo: str = ""
     images: list[str] = Field(default_factory=list, max_length=8)
     clips: list[str] = Field(default_factory=list, max_length=8)
     language: str = Field(default="en-US", pattern=r"^[a-z]{2,3}-[A-Z]{2}$")
     aspect_ratios: list[Aspect] = Field(default_factory=lambda: ["9:16"], min_length=1, max_length=3)
     duration: Literal[15, 30] = 15
+    autonomous: bool = False
+    simulation: bool = False
+    stop_for_approval: bool = False
+    camera_style: str = Field(default="", max_length=160)
+    concept_id: int | None = Field(default=None, ge=1, le=3)
+    budget_usd: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    clip_actions: list[str] = Field(default_factory=list, max_length=8)
     voiceover_mode: Literal["auto", "voice", "music_only"] = "auto"
     voice_choice: int = Field(default=1, ge=1, le=3)
     voice_style: Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)] = (
@@ -66,7 +74,7 @@ class Brief(BaseModel):
     @field_validator("offer", "business_name", "product_or_service", "cta_text", "target_audience", "tone")
     @classmethod
     def single_line(cls, value: str) -> str:
-        if len(value.splitlines()) != 1:
+        if value and len(value.splitlines()) > 1:
             raise ValueError("must be a single line")
         return value
 
@@ -101,15 +109,9 @@ class Brief(BaseModel):
         return value
 
     def model_post_init(self, context) -> None:
-        if not (self.cta_url or self.cta_phone):
-            raise ValueError("provide cta_url or cta_phone")
-        if not self.images and not self.clips:
-            raise ValueError(
-                "No usable client photos or video footage supplied. "
-                "Provide at least one sharp photo (images) or video clip (clips) — "
-                "code-drawn illustrations are never used as visuals."
-            )
-
+        if self.clip_actions and (len(self.clip_actions) != len(self.clips)
+                                  or any(not line.strip() or len(line) > 200 for line in self.clip_actions)):
+            raise ValueError("provide one short action per supplied clip")
     @property
     def uses_voiceover(self) -> bool:
         """15s ads default to music + kinetic text; 30s ads default to voiceover."""
@@ -122,7 +124,7 @@ class Brief(BaseModel):
 
 @dataclass(frozen=True)
 class Assets:
-    logo: Path
+    logo: Path | None
     images: tuple[Path, ...]
     clips: tuple[Path, ...]
     posters: tuple[Path, ...]
@@ -205,7 +207,9 @@ def prepare_assets(brief: Brief, root: Path, base_dir: Path | None, storage=None
     logo = root / "logo.png"
     digest = hashlib.sha256()
 
-    def prepare(value: str, name: str, kind: str) -> Path:
+    def prepare(value: str, name: str, kind: str):
+        if not value:
+            return None
         dest = root / name
         try:
             _materialize(value, raw, base_dir, storage, _VIDEO_MAX if kind == "clip" else _IMAGE_MAX)
@@ -228,11 +232,9 @@ def prepare_assets(brief: Brief, root: Path, base_dir: Path | None, storage=None
             raise BriefError(f"{name}: {exc}") from exc
         return dest
 
-    prepare(brief.logo, logo.name, "logo")
-    images = tuple(prepare(value, f"image-{i}.jpg", "photo") for i, value in enumerate(brief.images, 1))
-    clips = tuple(prepare(value, f"clip-{i}.mp4", "clip") for i, value in enumerate(brief.clips, 1))
-    if not images and not clips:
-        raise BriefError("No usable client photos or video footage provided. Please supply sharp photos or footage.")
+    logo_path = prepare(brief.logo, logo.name, "logo")
+    images = tuple(p for p in (prepare(value, f"image-{i}.jpg", "photo") for i, value in enumerate(brief.images, 1)) if p)
+    clips = tuple(p for p in (prepare(value, f"clip-{i}.mp4", "clip") for i, value in enumerate(brief.clips, 1)) if p)
     posters = []
     for i, clip in enumerate(clips, 1):
         poster = root / f"poster-{i}.jpg"
@@ -244,4 +246,4 @@ def prepare_assets(brief: Brief, root: Path, base_dir: Path | None, storage=None
         except (OSError, ValueError, RuntimeError) as exc:
             raise BriefError(f"{clip.name}: cannot use opening footage ({exc})") from exc
         posters.append(poster)
-    return Assets(logo, images, clips, tuple(posters), digest.hexdigest())
+    return Assets(logo_path, images, clips, tuple(posters), digest.hexdigest())
