@@ -1212,6 +1212,24 @@ def generate(
         state.update(status="verified_export", release_eligible=quality_report["release_eligible"],
                      files={name: digest(out / name) for name in filenames})
         write_json(state_path, state)
+        manifest = {
+            "pipeline_version": PIPELINE_VERSION,
+            "mode": "production" if real else "simulation",
+            "models": {
+                "reasoning_and_orchestration": settings.PROMO_GEMINI_MODEL,
+                "image_generation": settings.PROMO_IMAGE_MODEL,
+                "video_generation": settings.PROMO_VEO_MODEL,
+                "voice_synthesis": settings.PROMO_CHIRP_VOICE or "Chirp3-HD",
+            },
+            "story": getattr(brief, "story", "") or brief.offer,
+            "product_or_service": brief.product_or_service,
+            "duration": brief.duration,
+            "aspect_ratios": brief.aspect_ratios,
+            "deliverables": [name for name in filenames],
+            "quality_eligible": quality_report.get("release_eligible", False),
+            "cost_report": budget.report(),
+        }
+        _json(out / "production_manifest.json", manifest)
         status = "completed_with_warnings" if (real and notes) or any(checks.values()) or (publish_prefix and len(uploaded) != len(filenames)) else "completed"
         return {
             "status": status,

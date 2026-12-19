@@ -57,8 +57,7 @@ def choose_image_model(names: list[str]) -> str:
     preferences = (
         "gemini-3.1-pro-image",
         "gemini-3-pro-image",
-        "gemini-3.1-flash-image",
-        "gemini-2.5-flash-image",
+        "imagen-3.0-generate-002",
     )
     for preference in preferences:
         for name in names:

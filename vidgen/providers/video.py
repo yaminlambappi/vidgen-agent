@@ -129,7 +129,11 @@ class VeoVideoGenerator(VideoGenerator):
             raise ValueError("reference assets cannot be combined with frame inputs or extension")
         if (last_frame and not first_frame) or (extend_video and first_frame):
             raise ValueError("invalid frame and extension combination")
-        if ref_list:
+        is_omni = "omni" in self.model.lower()
+        if is_omni:
+            # Gemini Omni supports flexible durations from 3 to 15 seconds
+            dur = max(3, min(int(duration), 15))
+        elif ref_list:
             dur = 8
         else:
             valid = set(settings.VEO_VALID_DURATIONS) or {4, 6, 8}

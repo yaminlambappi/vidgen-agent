@@ -18,8 +18,8 @@ class Settings:
     GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     GCS_BUCKET = os.getenv("GCS_BUCKET", "vidgen-ag")
 
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-3.5-flash")
-    VEO_MODEL = os.getenv("VEO_MODEL", "veo-3.1-generate-001")
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-4-carbon")
+    VEO_MODEL = os.getenv("VEO_MODEL", "gemini-omni-1.2-flash")
     VEO_RESOLUTION = os.getenv("VEO_RESOLUTION", "1080p")
 
     # One seed drives Gemini, Veo, and every procedural sound. Change it for a new take.
@@ -72,10 +72,10 @@ class Settings:
     CINEMATIC_LYRIA_USD = os.getenv("CINEMATIC_LYRIA_USD", "0.50")
     CINEMATIC_UPSCALE_USD = os.getenv("CINEMATIC_UPSCALE_USD", "0.15")
     # Defaults checked against the official lifecycle table in docs/autonomous.md.
-    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
+    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-carbon")
     PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "global")
-    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "gemini-3.1-flash-image")
-    PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "veo-3.1-generate-001")
+    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "imagen-3.0-generate-002")
+    PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "gemini-omni-1.2-flash")
     # PROMO_GEMINI_TTS_MODEL is not used for generation; Cloud TTS uses the google-cloud-texttospeech SDK.
     PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "")
     PROMO_CHIRP_VOICE = os.getenv("PROMO_CHIRP_VOICE", "")
