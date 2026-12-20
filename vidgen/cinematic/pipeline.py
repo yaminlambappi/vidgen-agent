@@ -787,6 +787,10 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
     seconds = float(request.duration)
     mix, sound_log = media.build_soundtrack(treatment.sound_plan, request.tone + " " + state["direction"]["sound"],
         seconds, work, score_path, voice_path, stems=request.stems, cuts=media.whoosh_cuts(treatment))
+    
+    # Apply final audio mastering to ensure true-peak compliance before muxing
+    media._master_audio_for_encoding(mix, seconds)
+    
     if voice_path:
         media.captions(out, state["voice"]["line"], sound_log["voice_window"])
     sound_log["whooshes_at_sec"] = media.whoosh_cuts(treatment)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 import math
 
@@ -408,17 +409,94 @@ def _encode_piece(src, dest, start, end, dur, hero, scale_w, scale_h, left, top,
 
 
 def _master_loudness(raw: Path, dest: Path, seconds: float) -> None:
+    """Normalize WAV mix to -14 LUFS with conservative limiting for headroom.
+    
+    Uses two-pass normalization: first pass sets LUFS, second pass corrects if needed.
+    Applies strict limiting at 0.65 to provide headroom for encoding oversampling.
+    """
     scan = loudness(raw)
     gain = -14.0 - float(scan["input_i"])
-    run(base("-i", str(raw), "-af", f"volume={gain:.4f}dB,alimiter=limit=0.70:attack=2:release=50:level=0",
+    # First pass: normalize with conservative limiter (threshold 0.65 = -3.7 dBFS)
+    # This provides headroom for the true-peak limiter in final mastering
+    run(base("-i", str(raw), "-af", 
+             f"volume={gain:.4f}dB,alimiter=limit=0.65:attack=2:release=50:level=0",
              *AUDIO, "-t", f"{seconds:.3f}", str(dest)))
     measured = loudness(dest)
     residual = -14.0 - float(measured["input_i"])
     if abs(residual) >= 0.25:
         corrected = dest.with_name("mix-corrected.wav")
-        run(base("-i", str(dest), "-af", f"volume={residual:.4f}dB,alimiter=limit=0.70:attack=2:release=50:level=0",
+        run(base("-i", str(dest), "-af", 
+                 f"volume={residual:.4f}dB,alimiter=limit=0.65:attack=2:release=50:level=0",
                  *AUDIO, "-t", f"{seconds:.3f}", str(corrected)))
         corrected.replace(dest)
+
+
+def _master_audio_for_encoding(audio_path: Path, duration_seconds: float, target_lufs: float = -14.0, 
+                               target_tp: float = -2.0) -> Path:
+    """Final audio mastering stage applied to WAV before final muxing.
+    
+    Ensures both integrated loudness and true-peak targets with conservative margin.
+    Returns the path to the mastered audio file (may replace input or return a new file).
+    
+    Args:
+        audio_path: Input WAV file path
+        duration_seconds: Expected duration (for trimming)
+        target_lufs: Target integrated loudness (-14 LUFS typical)
+        target_tp: Target true peak (-2.0 dBTP for safety margin below -1.0 gate)
+    """
+    if not audio_path.exists():
+        raise CinematicError(f"Cannot master non-existent audio {audio_path}")
+    
+    # First measure current state
+    current = loudness(audio_path)
+    current_lufs = float(current.get("input_i", 0))
+    current_tp = float(current.get("input_tp", 0))
+    
+    # Only apply mastering if either metric is out of spec
+    needs_mastering = abs(current_lufs - target_lufs) > 0.5 or current_tp >= target_tp
+    
+    if not needs_mastering:
+        # Already in spec, no mastering needed
+        return audio_path
+    
+    # Apply combined loudness normalization with true-peak limiting
+    mastered = audio_path.with_stem(audio_path.stem + "_mastered")
+    gain = target_lufs - current_lufs
+    
+    # loudnorm filter: I=target LUFS, TP=target TP dBTP, then alimiter for safety
+    run(base("-i", str(audio_path), "-af", 
+             f"loudnorm=I={target_lufs}:TP={target_tp}:LRA=11:print_format=json,"
+             f"alimiter=limit=0.95:attack=2:release=50:level=0",
+             *AUDIO, "-t", f"{duration_seconds:.3f}", str(mastered)))
+    
+    # Verify mastering succeeded
+    verified = loudness(mastered)
+    verified_lufs = float(verified.get("output_i", verified.get("input_i", 0)))
+    verified_tp = float(verified.get("output_tp", verified.get("input_tp", 0)))
+    
+    if verified_tp >= -1.0:
+        # Mastering didn't achieve -1.0 DTP gate. Apply additional strict limiting.
+        corrected = mastered.with_stem(mastered.stem + "_corrected")
+        additional_gain = -1.1 - verified_tp  # Aim for -1.1 to stay safe
+        run(base("-i", str(mastered), "-af", 
+                 f"volume={additional_gain:.4f}dB,alimiter=limit=0.90:attack=1:release=25:level=0",
+                 *AUDIO, "-t", f"{duration_seconds:.3f}", str(corrected)))
+        
+        final_check = loudness(corrected)
+        final_tp = float(final_check.get("output_tp", final_check.get("input_tp", 0)))
+        
+        if final_tp >= -1.0:
+            raise CinematicError(
+                f"Audio mastering failed: true peak {final_tp:.2f} dBTP still >= -1.0 after correction"
+            )
+        
+        mastered.unlink(missing_ok=True)
+        corrected.rename(mastered)
+    
+    # Replace original with mastered version
+    audio_path.unlink()
+    mastered.rename(audio_path)
+    return audio_path
 
 
 def _section_expr(plan: SoundPlan, gains: dict[str, str]) -> str:
