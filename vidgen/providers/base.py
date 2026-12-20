@@ -1,6 +1,16 @@
 from abc import ABC, abstractmethod
 from typing import Callable, List
-from vidgen.models import GenerationJob
+from pydantic import BaseModel
+
+
+class GenerationJob(BaseModel):
+    """Video generation job."""
+    job_id: str
+    prompt: str
+    duration: int
+    status: str = "pending"
+    artifact_uri: str | None = None
+    error: str | None = None
 
 
 class VideoGenerator(ABC):

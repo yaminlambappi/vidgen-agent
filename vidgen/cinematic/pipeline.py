@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from vidgen.config import settings
-from vidgen.promo.budget import Budget, BudgetExhausted
+from .budget import Budget, BudgetExhausted
 from vidgen.utils.retry import RateLimitExhausted
 from vidgen.utils.evidence import digest, export_evidence, write_json
 

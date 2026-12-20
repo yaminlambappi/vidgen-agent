@@ -8,8 +8,7 @@ from pathlib import Path
 from typing import Iterable, Optional
 from google import genai
 from google.genai import types
-from vidgen.providers.base import VideoGenerator
-from vidgen.models import GenerationJob
+from vidgen.providers.base import VideoGenerator, GenerationJob
 from vidgen.config import settings
 from vidgen.utils.retry import AttemptBlocked, RateLimitExhausted, call_with_retry
 

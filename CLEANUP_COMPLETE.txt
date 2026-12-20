@@ -1,0 +1,50 @@
+VIDGEN CLEANUP COMPLETE
+========================
+
+REMOVED APPLICATIONS:
+- vidgen/promo/     (promotional video application)
+- vidgen/ads/       (advertising application)  
+- vidgen/scifi/     (science fiction application)
+- archived/         (obsolete code archive)
+
+REMOVED ROOT CLUTTER:
+- cli.py            (redundant entry point)
+- main.py           (obsolete FastAPI server)
+- requirements.txt.bak
+- verify.log, verify2.log
+- test_production_flag.py
+- run_benchmark.sh, run_production.sh
+- docs/             (obsolete documentation)
+- examples/         (unused examples)
+- references/       (unused references)
+
+REMOVED TESTS:
+- test_ads.py
+- test_promo.py, test_promo_api.py, test_promo_integration_v2.py
+- test_scifi.py
+
+CLEANED SCRIPTS:
+- Removed debug/test scripts from scripts/
+- Kept: deploy.sh, iam_requirements.md
+
+REMAINING STRUCTURE:
+vidgen/
+  ├── cinematic/          ONE cinematic application
+  │   ├── pipeline.py     Main production orchestrator
+  │   ├── intelligence/   AI creative intelligence
+  │   ├── schema.py       Data contracts
+  │   ├── media.py        Video/audio processing
+  │   ├── budget.py       Cost management
+  │   └── cli.py          Command interface
+  ├── providers/          GCP integration (Veo, GCS)
+  ├── utils/              Media utilities
+  ├── config.py           Settings
+  ├── model_registry.py   Model catalog
+  ├── cli.py              Unified CLI wrapper
+  └── __main__.py         Package entry point
+
+ENTRY POINT:
+  python -m vidgen "Create a cinematic video about..."
+
+STATUS: ✅ CLEANUP COMPLETE
+ONE application. ONE purpose. Cinematic video generation.
