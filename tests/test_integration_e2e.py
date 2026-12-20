@@ -23,7 +23,7 @@ import pytest
 from vidgen.cinematic.pipeline import generate, _write_take_provenance
 from vidgen.cinematic.schema import validate_request
 from vidgen.config import settings
-from vidgen.promo.budget import Budget, BudgetExhausted
+from vidgen.cinematic.budget import Budget, BudgetExhausted
 
 # Standard test request — a real CinematicRequest for the LAMLAB story
 REQUEST = {

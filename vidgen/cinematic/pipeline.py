@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
-import shutil
+import uuid
+from .journal import Journal, fingerprint
+from .intelligence.experience import local_ledger, Outcome
+from .direction import direct, compile_shots
 import time
 from pathlib import Path
 
@@ -38,12 +41,61 @@ from .schema import (
 )
 
 
-def generate(
+def generate(request: CinematicRequest | dict, out: Path, *, simulation: bool = False,
+             live: bool = False, plan_only: bool = False, **options) -> dict:
+    out = Path(out)
+    journal = Journal(out)
+    if live and (simulation or plan_only):
+        raise CinematicError("choose a single production mode")
+    mode = "production" if live else "simulation"
+    with journal.lease(mode):
+        try:
+            request = validate_request(request.model_dump() if isinstance(request, CinematicRequest) else request)
+            if live:
+                direction = direct(request)
+                estimate = plan_cost(len(allocate_shots(request.duration,bpm_for(request.tone),direction.pace)))
+                write_json(out/"proposal.json",dict(direction=direction.model_dump(),estimate=estimate,
+                                                    authorized=False,requested_budget=job_budget(request.budget_usd)))
+            if live and not settings.is_production:
+                raise CinematicError("live requires production flags and owner authorization")
+            result = _produce(request, out, simulation=not live, plan_only=plan_only, **options)
+            quality = result.get("quality_report")
+            status = "planned" if plan_only else "paused"
+            if quality:
+                status = "FAILED" if quality["technical_failures"] else "REVIEW_DRAFT"
+                if live and quality["unverified_gates"] and not quality["technical_failures"]:
+                    status = "BLOCKED"
+                if quality["release_eligible"] and live and not quality["technical_failures"] and not quality["unverified_gates"]:
+                    status = "ACCEPTED"
+            report = journal.finish(status, {"stage_result":result["status"], "paid_calls":result["paid_calls"],
+                                             "technical_failures":(quality or {}).get("technical_failures", [])})
+            result["production_status"] = report["status"]
+            if report["status"] in ("FAILED","BLOCKED","CANCELLED"):
+                result["files"] = {"production_report.json":str(out/"production_report.json")}
+            return result
+        except Exception as exc:
+            blocked = isinstance(exc, (CinematicError, BudgetExhausted)) and not isinstance(exc,NoAcceptedTake)
+            journal.finish("BLOCKED" if blocked else "FAILED", {"error":type(exc).__name__})
+            raise
+
+
+def _archive(out: Path, *folders: str) -> None:
+    archive = out / "revisions" / uuid.uuid4().hex
+    for name in (*folders, "master.mp4", "final_16x9.mp4", "final_9x16.mp4", "final_1x1.mp4",
+                 "timeline.json", "edit.json", "captions.srt", "captions.vtt", "captioned.mp4", "quality_report.json", "qa_report.md", "contact_sheet.jpg", "thumbnail.jpg"):
+        path = out / name
+        if path.exists():
+            archive.mkdir(parents=True, exist_ok=True)
+            path.rename(archive / name)
+
+
+def _produce(
     request: CinematicRequest | dict,
     out: Path,
     *,
     simulation: bool = False,
     autonomous: bool = False,
+    plan_only: bool = False,
     stop_after: str | None = None,
     concept: int | None = None,
     keyframes: dict | None = None,
@@ -57,9 +109,13 @@ def generate(
     if stop_after not in (None, "concept", "keyframes", "takes"):
         raise CinematicError("unknown stop")
     if real:
-        if not settings.OWNER_BUDGET_USD or not settings.OWNER_RUN_ID:
+        if not settings.OWNER_BUDGET_USD or not settings.OWNER_RUN_ID.strip():
             raise CinematicError("live cinematic run requires explicit owner authorization")
-        limit = min(limit, float(settings.OWNER_BUDGET_USD), float(settings.CINEMATIC_JOB_BUDGET_USD), 25)
+        limit = min(limit, job_budget(float(settings.OWNER_BUDGET_USD)), job_budget())
+        from vidgen.model_registry import live_checks
+        problems = live_checks(request.voiceover)
+        if problems:
+            raise CinematicError("live preflight blocked: " + ", ".join(problems))
     state = _load_state(out, request, limit)
     mode = "production" if real else "simulation"
     if state.get("mode", mode) != mode or (real and "mode" not in state and (out / "job_state.json").exists()):
@@ -69,20 +125,28 @@ def generate(
     choices = state.setdefault("selections", {})
     if real and not fits_budget(state["estimate"], limit):
         raise CinematicError("planned production exceeds the owner cap before any paid call")
-    if state["estimate"]["veo_takes"] > int(settings.CINEMATIC_MAX_VEO_CLIPS):
+    if real and state["estimate"]["image_calls"] > settings.CINEMATIC_MAX_IMAGE_CALLS:
+        raise CinematicError("planned stills exceed the image call ceiling")
+    if real and state["estimate"]["gemini_calls"] > settings.CINEMATIC_MAX_GEMINI_CALLS:
+        raise CinematicError("planned reviews exceed the reasoning call ceiling")
+    if real and state["estimate"]["veo_takes"] > int(settings.CINEMATIC_MAX_VEO_CLIPS):
         raise CinematicError(
             f"this cut needs {state['estimate']['veo_takes']} Veo takes, above CINEMATIC_MAX_VEO_CLIPS"
         )
-    budget = _budget(real, limit, state["estimate"]["veo_takes"])
+    budget = _budget(real, limit, min(state["estimate"]["veo_takes"], settings.CINEMATIC_MAX_VEO_CLIPS))
+    budget.check_active = Journal(out).active
     if real:
         from vidgen.providers.storage import CloudStorageProvider
         budget.bind_owner(CloudStorageProvider())
+        infrastructure = f"infrastructure/{fingerprint([request.locked(), str(out.resolve())])}"
+        if not budget.operation(infrastructure):
+            budget.reserve("infrastructure",infrastructure)
     else:
         budget.restore(state.get("budget_events") or [])
     if not state.get("concepts"):
         _fill_concepts(state, request, real, budget)
     _write_concepts(out, state, limit, budget)
-    if autonomous and concept is None:
+    if (autonomous or plan_only) and concept is None:
         selected = min(state["concepts"], key=lambda item: item["rank"])
         concept = state.get("selected_concept") or selected["index"]
         choices.setdefault("concept", {"source": "automatic", "reason": "highest ranked feasible concept"})
@@ -92,7 +156,7 @@ def generate(
         _write_cost(out, state, budget, real)
         return _stop(out, state, real, budget, "awaiting_concept",
                      "Pick a concept. Passing --concept N is the approval. No concept was selected.")
-    if not fits_budget(state["estimate"], limit):
+    if not plan_only and not fits_budget(state["estimate"], limit) and (real or request.budget_usd is not None):
         raise CinematicError(
             f"planned worst case ${state['estimate']['worst_case_usd']:.2f} exceeds the ${limit:.2f} hard cap"
         )
@@ -100,16 +164,24 @@ def generate(
         choices.pop("keyframes", None)
         choices.pop("takes", None)
     _select_concept(out, state, int(concept))
-    treatment = _ensure_treatment(state)
+    treatment = _ensure_treatment(state, budget if real else None)
+    if not state.get("scenes"):
+        compile_shots(state, request, treatment)
+    dependencies = fingerprint([{k:v for k,v in state["production_bible"].items() if k != "version"}, state["treatment"], state["direction"],
+                                state["image_model"], settings.PROMO_VEO_MODEL, digest(request.logo) if request.logo else None])
+    if state.get("dependency_hash") != dependencies:
+        if state.get("keyframes") or state.get("takes"):
+            _archive(out, "keyframes", "takes", "finish")
+            for field in ("keyframes","takes","take_picks","keyframe_picks"):
+                state[field] = None
+            state.pop("delivery",None)
+            state["notes"].append("Invalidated dependent assets following creative revision")
+        state["dependency_hash"] = dependencies
     (out / "treatment.md").write_text(treatment_markdown(treatment, _selected(state)), encoding="utf-8")
-    if autonomous and not request.company:
-        sentences = [s.strip() for s in request.story.split(".") if s.strip()]
-        for n, shot in enumerate(treatment.shots):
-            shot.action = sentences[round(n * (len(sentences)-1) / max(1, len(treatment.shots)-1))] + ". " + shot.role
-            shot.speed_ramp = False
-            shot.focal_x = .5
-        state["treatment"] = treatment.model_dump()
-        (out / "treatment.md").write_text(treatment_markdown(treatment, _selected(state)))
+    _save(out, state, budget, "planned")
+    if plan_only:
+        _write_cost(out, state, budget, real)
+        return _stop(out, state, real, budget, "planned", "Offline plan only. No generation authorized.")
     _ensure_keyframes(out, state, real, budget)
     _write_cost(out, state, budget, real)
     if stop_after == "keyframes":
@@ -138,10 +210,17 @@ def generate(
     if takes is None or stop_after == "takes":
         return _stop(out, state, real, budget, "awaiting_takes",
                      "Pick one take per shot. The preselected radio is the highest motion rank, not an approval.")
-    state["take_picks"] = _validate_picks(takes, state, "takes")
+    new_picks = _validate_picks(takes, state, "takes")
+    if state.get("take_picks") and {int(k):v for k,v in state["take_picks"].items()} != new_picks:
+        _archive(out, "finish")
+        state.pop("delivery",None)
+    state["take_picks"] = new_picks
     _check_picks(out, state["takes"], "takes", state["take_picks"], real)
     _save(out, state, budget)
-    _finish(out, state, real, budget)
+    delivery = state.get("delivery") or {}
+    if not delivery or not all((out/name).resolve().is_relative_to(out.resolve()) and (out / name).is_file()
+                               and digest(out / name) == sha for name,sha in delivery.items()):
+        _finish(out, state, real, budget)
     return {
         "status": "measurements_ready",
         "mode": "production" if real else "simulation",
@@ -157,7 +236,7 @@ def _eligible(item, real):
     review = item.get("ai_evaluation") or {}
     if review.get("critical_defects") or review.get("approval_decision") is False:
         return False
-    return not real or (review.get("approval_decision") is True and item.get("source", "veo") == "veo")
+    return not real or (review.get("approval_decision") is True and item.get("source") in ("veo", "generated") and "simulation" not in review.get("evaluator",""))
 
 
 def _auto_picks(rows, key, real):
@@ -177,8 +256,13 @@ def _check_picks(out, rows, key, picks, real):
         item = next((i for i in row[key] if i["index"] == chosen), None)
         if not item or not _eligible(item, real):
             raise CinematicError(f"shot {number} has a missing or rejected {key} selection")
-        path = out / item["src"]
-        if real and key == "takes" and _read_take_provenance(path) != "veo":
+        path = (out / item["src"]).resolve()
+        if not path.is_relative_to(out.resolve()) or not path.is_file() or not item.get("sha256"):
+            raise CinematicError("missing or untrusted asset")
+        if real and key == "candidates" and item.get("source") != "generated":
+            raise CinematicError("unverified keyframe provenance")
+        if real and key == "takes" and (item["ai_evaluation"].get("asset_sha256") != item["sha256"]
+                                         or _read_take_provenance(path) != "veo"):
             raise CinematicError(f"shot {number} has no production provenance")
         sha = digest(path)
         if item.get("sha256", sha) != sha:
@@ -187,11 +271,13 @@ def _check_picks(out, rows, key, picks, real):
 
 
 def _budget(real: bool, limit: float, veo_takes: int) -> Budget:
+    from vidgen.model_registry import CONFIG
     return Budget(
         real, budget_usd=limit, max_veo_clips=veo_takes, veo_guard=int(settings.CINEMATIC_MAX_VEO_CLIPS),
         gemini_limit=int(settings.CINEMATIC_MAX_GEMINI_CALLS), image_limit=int(settings.CINEMATIC_MAX_IMAGE_CALLS),
         inclusive_cap=True,
         extra_providers={
+            "infrastructure": (1, str(CONFIG.get("infrastructure_max_usd") or 0)),
             "lyria": (2, settings.CINEMATIC_LYRIA_USD),
             "upscale": (4, settings.CINEMATIC_UPSCALE_USD),
         },
@@ -201,14 +287,22 @@ def _budget(real: bool, limit: float, veo_takes: int) -> Budget:
 def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
     path = out / "job_state.json"
     locked = request.locked()
-    if path.is_file():
-        saved = json.loads(path.read_text(encoding="utf-8"))
+    record = Journal(out).load()
+    if record or path.is_file():
+        saved = record or json.loads(path.read_text(encoding="utf-8"))
+        if saved.get("tenant", fingerprint("local")) != fingerprint(settings.TENANT_ID):
+            raise CinematicError("production tenant differs")
+        saved.setdefault("direction", direct(request).model_dump())
         if saved.get("request") == locked and float(saved.get("budget_usd", -1)) == float(limit):
             return saved
         raise CinematicError("saved inputs or budget differ. Use a new directory")
-    count = len(allocate_shots(request.duration, bpm_for(request.tone)))
+    direction = direct(request)
+    count = len(allocate_shots(request.duration, bpm_for(request.tone), direction.pace))
     return {
-        "version": 1,
+        "version": 2,
+        "tenant":fingerprint(settings.TENANT_ID),
+        "requested_budget": request.budget_usd,
+        "direction": direction.model_dump(),
         "request": locked,
         "budget_usd": limit,
         "estimate": plan_cost(count),
@@ -222,7 +316,7 @@ def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
         "take_picks": None,
         "research": {"research_status": "not_run"},
         "image_model": settings.CINEMATIC_IMAGE_MODEL.strip() or settings.PROMO_IMAGE_MODEL,
-        "image_model_note": "When paid calls are on and CINEMATIC_IMAGE_MODEL is empty, the project model list is checked for a pro image model.",
+        "image_model_note": "Configured candidate only. Live preflight is required.",
         "music": {"source": "not_started"},
         "upscale": {"applied": False, "reason": "not_started"},
         "production_bible": None,
@@ -238,7 +332,7 @@ def _fill_concepts(state: dict, request: CinematicRequest, real: bool, budget: B
         state["concepts"] = [item.model_dump() for item in _plan_concepts(request, True, budget, gemini, state["research"])]
         state["concepts_source"] = "gemini"
         # Build production bible from research and concepts
-        _build_production_bible(state, request, budget=budget, gemini=gemini)
+        _build_production_bible(state, request)
         return
     state["concepts"] = [item.model_dump() for item in offline_concepts(request)]
     state["concepts_source"] = "offline"
@@ -285,20 +379,26 @@ def _plan_concepts(request, real: bool, budget, gemini, research: dict) -> list[
         prompt += "\nVerified facts you may use and must not go beyond:\n" + json.dumps(facts, ensure_ascii=False)
     else:
         prompt += "\nNo verified research facts are available. Use only the client's words."
-    return accept_model_concepts(gemini_json(gemini, budget, prompt, "cinematic/concepts"), request)
+    for attempt in range(2):
+        try:
+            result = gemini_json(gemini,budget,prompt,f"concepts/{fingerprint(prompt)}/{attempt}")
+            return accept_model_concepts(result, request)
+        except ValueError as exc:
+            if attempt:
+                raise CinematicError("concept response failed validation") from exc
+            prompt += "\nRepair the JSON response using the exact required fields and devices."
+    raise CinematicError("no concept response")
 
 
 def _research(request: CinematicRequest, budget: Budget) -> dict:
-    from vidgen.ads.research import research
-    from vidgen.promo.cloud import Cloud
-
-    try:
-        dossier = research(request.company, f"{request.story}\nURL: {request.url}", Cloud(budget, None), budget)
-    except Exception as exc:
-        return {"research_status": "failed", "reason": type(exc).__name__, "verified_facts": [], "url": request.url}
-    data = dossier.model_dump()
-    data["url"] = request.url
-    return data
+    # TODO: Implement brand research when needed
+    # Stub for now - ads.research was deleted with ads module
+    return {
+        "research_status": "skipped",
+        "reason": "research_not_implemented",
+        "verified_facts": [],
+        "url": request.url or ""
+    }
 
 
 def _write_concepts(out: Path, state: dict, limit: float, budget: Budget) -> None:
@@ -327,6 +427,7 @@ def _select_concept(out: Path, state: dict, concept: int) -> None:
         state["treatment"] = None
         state["keyframes"] = None
         state["keyframe_picks"] = None
+        state.pop("delivery",None)
         state["takes"] = None
         state["take_picks"] = None
         # Rebuild production bible with selected concept
@@ -342,8 +443,8 @@ def _select_concept(out: Path, state: dict, concept: int) -> None:
             )
         except Exception as exc:
             state["notes"].append(f"production bible rebuild failed: {type(exc).__name__}")
-        for folder in ("keyframes", "takes", "finish"):
-            shutil.rmtree(out / folder, ignore_errors=True)
+        state.pop("scenes", None)
+        _archive(out, "keyframes", "takes", "finish")
 
 
 def _selected(state: dict) -> Concept:
@@ -353,7 +454,7 @@ def _selected(state: dict) -> Concept:
     raise CinematicError("selected concept is missing")
 
 
-def _ensure_treatment(state: dict) -> Treatment:
+def _ensure_treatment(state: dict, budget: Budget | None = None) -> Treatment:
     if state.get("treatment"):
         return Treatment.model_validate(state["treatment"])
     request = CinematicRequest.model_validate(state["request"])
@@ -363,15 +464,21 @@ def _ensure_treatment(state: dict) -> Treatment:
     if bible_data and bible_data.get("brand_profile"):
         try:
             from .intelligence.pipeline_bridge import build_intelligent_treatment
-            treatment = build_intelligent_treatment(state, request, concept)
+            from .providers import client
+            treatment = build_intelligent_treatment(state, request, concept, budget=budget,
+                client=client(settings.PROMO_GEMINI_LOCATION) if budget else None)
             if treatment is not None:
                 state["treatment"] = treatment.model_dump()
                 state.setdefault("notes", []).append("TreatmentWriter: used intelligence layer treatment")
                 return treatment
         except Exception as exc:
+            if budget:
+                raise
             state.setdefault("notes", []).append(
-                f"TreatmentWriter fallback: {type(exc).__name__}: {str(exc)[:200]}"
+                f"TreatmentWriter fallback: {type(exc).__name__}"
             )
+    if budget:
+        raise CinematicError("no validated treatment")
     # Legacy fallback
     treatment = build_treatment(request, concept)
     state["treatment"] = treatment.model_dump()
@@ -415,194 +522,86 @@ def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, 
 
 
 def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> None:
-    if state.get("keyframes"):
-        return
+    from .intelligence.pipeline_bridge import evaluate_keyframe
+    from .providers import client
     treatment = Treatment.model_validate(state["treatment"])
     model = state["image_model"]
-    gemini = None
-    if real:
-        from .providers import choose_image_model, client, list_model_names
-        gemini = client(settings.PROMO_GEMINI_LOCATION)
-        try:
-            model = choose_image_model(list_model_names(gemini))
-            state["image_model_note"] = f"selected {model} from the project model list"
-        except Exception as exc:
-            state["image_model_note"] = f"model list failed ({type(exc).__name__}); using {model}"
-        state["image_model"] = model
-
-    # Build subject lock prefix from production bible for prompt enrichment
-    bible_data = state.get("production_bible") or {}
-    try:
-        from .intelligence.pipeline_bridge import build_reference_prompt_prefix
-        subject_prefix = build_reference_prompt_prefix(bible_data, 0)
-    except Exception:
-        subject_prefix = ""
-
+    gemini = client(settings.PROMO_GEMINI_LOCATION) if real else None
+    bible = state["production_bible"]
     (out / "keyframes").mkdir(parents=True, exist_ok=True)
-    rows = []
-    for shot in treatment.shots:
-        measured = []
-        for candidate in range(1, CANDIDATES_PER_SHOT + 1):
-            relative = f"keyframes/shot-{shot.index:02d}-c{candidate}.jpg"
-            dest = out / relative
-            if not dest.is_file() or dest.stat().st_size == 0:
-                if real:
-                    # Enrich the prompt with subject locks from the production bible
-                    base_prompt = image_prompt(treatment, shot, candidate)
-                    enriched_prompt = (subject_prefix + base_prompt) if subject_prefix else base_prompt
-                    _paid_keyframe(
-                        gemini, budget, model, enriched_prompt, dest,
-                        f"keyframe/{shot.index}/{candidate}",
-                    )
-                else:
-                    media.paint_still(dest, shot.index, candidate, (shot.focal_x, shot.focal_y))
-
-            # Add technical measurements
-            candidate_data = {"index": candidate, "src": relative, **media.measure_still(dest)}
-
-            # Add intelligence-layer evaluation when in production mode and budget allows
-            if real and gemini is not None:
-                try:
-                    from .intelligence.pipeline_bridge import evaluate_keyframe
-                    eval_result = evaluate_keyframe(
-                        dest, shot.index, shot.action[:100], bible_data,
-                        attempt=candidate, client=gemini, budget=budget,
-                    )
-                    candidate_data["ai_evaluation"] = {
-                        "overall_score": eval_result.get("overall_score", 0),
-                        "approval_decision": eval_result.get("approval_decision", False),
-                        "critical_defects": eval_result.get("critical_defects", []),
-                        "evaluator": eval_result.get("evaluator", ""),
-                    }
-                except Exception as exc:
-                    state.setdefault("notes", []).append(
-                        f"keyframe {shot.index}/{candidate} evaluation skipped: {type(exc).__name__}"
-                    )
-
-            measured.append(candidate_data)
-        media.rank_stills(measured)
-
-        # GAP 4: Keyframe correction loop — if all candidates failed evaluation in production mode,
-        # call CorrectionEngine and regenerate at least once more within budget.
-        if real and gemini is not None and all(
-            m.get("ai_evaluation", {}).get("approval_decision") is False
-            for m in measured if "ai_evaluation" in m
-        ) and any("ai_evaluation" in m for m in measured):
-            worst_candidate = next(
-                (m for m in sorted(measured, key=lambda x: x.get("ai_evaluation", {}).get("overall_score", 100))
-                 if m.get("ai_evaluation", {}).get("critical_defects")),
-                None,
-            )
-            if worst_candidate:
-                try:
-                    from .intelligence.pipeline_bridge import evaluate_keyframe
-                    from .intelligence.roles import CorrectionEngine
-                    from .intelligence.models import EvaluationResult, CriterionScore, ShotSpec, ProductionBible
-
-                    # Build a minimal ShotSpec for the correction engine
-                    correction_shot = ShotSpec(
-                        shot_id=f"shot-{shot.index:02d}",
-                        index=shot.index,
-                        start_sec=shot.start,
-                        duration_sec=shot.duration,
-                        narrative_purpose=f"Shot {shot.index}: {shot.action[:100]}",
-                        emotional_intention="engage",
-                        beat="middle",
-                        subject=shot.action[:80],
-                        subject_action=shot.action[:80],
-                        environment="environment from story",
-                        composition="rule of thirds",
-                        shot_size="medium",
-                        camera_angle="eye_level",
-                        lens_characteristics="35mm equivalent",
-                        camera_movement="motivated move",
-                        lighting_design="motivated practical source",
-                        color_palette="aligned with brand",
-                        start_frame_description=f"Shot {shot.index} opens.",
-                        end_frame_description=f"Shot {shot.index} settles.",
-                    )
-                    # Build evaluation from worst candidate data
-                    eval_data = worst_candidate.get("ai_evaluation", {})
-                    evaluation = EvaluationResult(
-                        asset_id=f"keyframe-shot-{shot.index:02d}-a{worst_candidate['index']}",
-                        asset_type="keyframe",
-                        evaluator=eval_data.get("evaluator", "image_critic"),
-                        criteria=[CriterionScore(
-                            criterion="visual_artifacts", score=3,
-                            evidence="All candidates failed evaluation",
-                        )],
-                        overall_score=float(eval_data.get("overall_score", 30.0)),
-                        critical_defects=list(eval_data.get("critical_defects", ["defect"])),
-                        approval_decision=False,
-                    )
-                    # Try to load bible for correction
-                    try:
-                        correction_bible = ProductionBible.model_validate(bible_data)
-                    except Exception:
-                        correction_bible = None
-
-                    if correction_bible is not None:
-                        engine = CorrectionEngine()
-                        directive = engine(evaluation, correction_shot, correction_bible, attempt=CANDIDATES_PER_SHOT + 1)
-                        if not directive.escalate_to_human and directive.revised_prompt:
-                            # Regenerate one more candidate with the corrected prompt
-                            correction_index = CANDIDATES_PER_SHOT + 1
-                            correction_relative = f"keyframes/shot-{shot.index:02d}-c{correction_index}.jpg"
-                            correction_dest = out / correction_relative
-                            try:
-                                _paid_keyframe(
-                                    gemini, budget, model, directive.revised_prompt,
-                                    correction_dest, f"keyframe/{shot.index}/correction",
-                                )
-                                corr_data = {"index": correction_index, "src": correction_relative,
-                                             **media.measure_still(correction_dest)}
-                                try:
-                                    corr_eval = evaluate_keyframe(
-                                        correction_dest, shot.index, shot.action[:100], bible_data,
-                                        attempt=correction_index, client=gemini, budget=budget,
-                                    )
-                                    corr_data["ai_evaluation"] = {
-                                        "overall_score": corr_eval.get("overall_score", 0),
-                                        "approval_decision": corr_eval.get("approval_decision", False),
-                                        "critical_defects": corr_eval.get("critical_defects", []),
-                                        "evaluator": corr_eval.get("evaluator", ""),
-                                    }
-                                except Exception:
-                                    pass
-                                measured.append(corr_data)
-                                media.rank_stills(measured)
-                                state.setdefault("notes", []).append(
-                                    f"keyframe shot {shot.index}: correction attempt regenerated candidate {correction_index}"
-                                )
-                            except Exception as exc:
-                                state.setdefault("notes", []).append(
-                                    f"keyframe correction for shot {shot.index} failed: {type(exc).__name__}"
-                                )
-                except Exception as exc:
-                    state.setdefault("notes", []).append(
-                        f"keyframe correction engine for shot {shot.index} failed: {type(exc).__name__}"
-                    )
-
-        rows.append({
-            "index": shot.index, "role": shot.role, "hero": shot.hero,
-            "rank_method": (
-                "ai_evaluation + luminance contrast" if any("ai_evaluation" in m for m in measured)
-                else "measured luminance contrast; a rank, not a selection"
-            ),
-            "candidates": measured,
-        })
+    rows = state["keyframes"] or []
     state["keyframes"] = rows
+    for pos, shot in enumerate(treatment.shots):
+        Journal(out).active()
+        if pos < len(rows):
+            row = rows[pos]
+            if row["index"] != shot.index:
+                raise CinematicError("keyframe checkpoint order changed")
+            if row.get("complete"):
+                continue
+        else:
+            row = dict(index=shot.index,role=shot.role,hero=shot.hero,candidates=[],complete=False,
+                       rank_method="eligible review then contrast" if real else "measured contrast")
+            rows.append(row)
+        measured = row["candidates"]
+        # One extra, evidence-driven still only if all regular candidates failed.
+        for index in range(len(measured)+1, CANDIDATES_PER_SHOT + 2):
+            correction = index > CANDIDATES_PER_SHOT
+            if correction and (not real or any(_eligible(c,real) for c in measured)):
+                break
+            prompt = image_prompt(treatment, shot, min(index,CANDIDATES_PER_SHOT))
+            if correction:
+                rejected = max(measured, key=lambda c:c["ai_evaluation"]["overall_score"])
+                review = rejected["ai_evaluation"]
+                issues = review.get("recommended_actions") or review.get("critical_defects")
+                if not issues:
+                    break
+                prompt += "\n" + (Path(__file__).parent / "prompts/correction-v1.txt").read_text().format(
+                    defect=json.dumps(issues),strategy="Simplify the composition to one clear silhouette.")
+            relative = f"keyframes/shot-{shot.index:02d}-c{index}.jpg"
+            dest = out / relative
+            key = fingerprint([state["dependency_hash"],shot.index,index,prompt,model])
+            operation = f"keyframe/{key}"
+            if real:
+                prior = budget.operation(operation)
+                if prior:
+                    if (prior["status"] != "completed" or not dest.is_file()
+                            or prior.get("sha256") != digest(dest)):
+                        raise CinematicError("keyframe must be reconciled before reuse")
+                else:
+                    if dest.exists():
+                        raise CinematicError("unverified keyframe present before provider submission")
+                    _paid_keyframe(gemini,budget,model,prompt,dest,operation)
+                    budget.checkpoint(operation,status="completed",sha256=digest(dest),model=model)
+            else:
+                media.paint_still(dest,shot.index,index,(shot.focal_x,shot.focal_y))
+            item = dict(index=index,src=relative,sha256=digest(dest),strategy_hash=key,
+                        source="generated" if real else "simulation", **media.measure_still(dest))
+            if real:
+                result = evaluate_keyframe(dest, shot.index, shot.action, bible,
+                                            attempt=index,client=gemini,budget=budget)
+                item["ai_evaluation"] = result
+                if result.get("evaluator") != "image_critic/gemini":
+                    raise CinematicError("keyframe inspection unavailable")
+                if result["confidence"] == "low" or any(c["score"] < state["direction"]["threshold"]
+                                                         for c in result["criteria"]):
+                    result["approval_decision"] = False
+            measured.append(item)
+            if real:
+                _save(out,state,budget,f"still/{shot.index}/{index}")
+        media.rank_stills(measured)
+        if real:
+            ranking = sorted(measured,key=lambda c:(not _eligible(c,True),-c["ai_evaluation"]["overall_score"],c["rank"]))
+            for rank,candidate in enumerate(ranking,1):
+                candidate.update(rank=rank,top=rank==1 and _eligible(candidate,True))
+        row["complete"] = True
+        _save(out,state,budget,f"keyframes/{shot.index}")
 
 
 def _write_take_provenance(take_path: Path, source: str) -> None:
     """Persist an asset-origin sidecar so resumes never misclassify assets."""
     marker = take_path.with_suffix(take_path.suffix + ".provenance.json")
-    try:
-        marker.write_text(
-            json.dumps({"source": source, "file": take_path.name, "sha256": digest(take_path)}), encoding="utf-8"
-        )
-    except OSError:
-        pass  # provenance is best-effort persistence; the pipeline state also records source
+    write_json(marker, {"source":source, "file":take_path.name, "sha256":digest(take_path)})
 
 
 def _read_take_provenance(take_path: Path) -> str | None:
@@ -612,412 +611,169 @@ def _read_take_provenance(take_path: Path) -> str | None:
         return None
     try:
         entry = json.loads(marker.read_text(encoding="utf-8"))
-        if entry.get("sha256") and entry["sha256"] != digest(take_path):
+        if entry.get("sha256") != digest(take_path) or entry.get("file") != take_path.name:
             return None
         return entry.get("source")
     except (OSError, ValueError):
         return None
 
 
+class NoAcceptedTake(CinematicError):
+    """The shot remains unmet. Failed material cannot enter the edit."""
+
+    def __init__(self, shot: int, attempts: int):
+        self.shot = shot
+        self.attempts = attempts
+        super().__init__(f"shot {shot} has no accepted take after {attempts} attempts")
+
+
 def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
-    if state.get("takes"):
-        return
+    from .intelligence.review import inspect_video
+    from .providers import client, render_veo_take
+    from vidgen.utils.media import IntegrityError
     treatment = Treatment.model_validate(state["treatment"])
-    picks = {int(key): int(value) for key, value in state["keyframe_picks"].items()}
+    picks = {int(k): int(v) for k, v in state["keyframe_picks"].items()}
     (out / "takes").mkdir(parents=True, exist_ok=True)
-    veo = storage = None
+    veo = storage = critic = None
     if real:
         from vidgen.providers.storage import CloudStorageProvider
         from vidgen.providers.video import VeoVideoGenerator
         veo = VeoVideoGenerator()
         veo.model = settings.PROMO_VEO_MODEL
         storage = CloudStorageProvider()
+        critic = client(settings.PROMO_GEMINI_LOCATION)
     previous_uri = None
-    rows = []
-    for position, shot in enumerate(treatment.shots):
-        first = out / f"keyframes/shot-{shot.index:02d}-c{picks[shot.index]}.jpg"
-        nxt = treatment.shots[position + 1] if position + 1 < len(treatment.shots) else None
-        last_path = out / f"keyframes/shot-{nxt.index:02d}-c{picks[nxt.index]}.jpg" if nxt else None
-        takes = []
-        glass = not real and state.get("autonomous") and "glass" in state["request"]["story"].lower() and any(
-            word in state["request"]["story"].lower() for word in ("vessel", "blow", "molten"))
-        for take_index in range(1, (2 if glass else take_count(shot)) + 1):
-            mode = generation_mode(
-                shot, take_index,
-                has_next=bool(last_path and last_path.is_file()),
-                has_previous=position > 0,
-            )
-            relative = f"takes/shot-{shot.index:02d}-t{take_index}.mp4"
-            dest = out / relative
-            source = "simulation"
-            remote_uri = None
-            seed = seed_for(int(state["request"]["seed"]), shot.index, take_index)
-            if not real and dest.is_file() and _read_take_provenance(dest) != "simulated":
-                dest.replace(dest.with_suffix(".incomplete"))
-            # Production resume safety: an existing take file is only trusted
-            # when its provenance marker says "veo". Anything else (simulated
-            # output from an earlier simulation run, or no marker at all) is
-            # removed so the branch below regenerates it as a paid Veo take.
-            if real and dest.is_file() and dest.stat().st_size > 0:
-                marker = _read_take_provenance(dest)
-                if marker != "veo":
-                    state["notes"].append(
-                        f"shot {shot.index} take {take_index}: existing file provenance "
-                        f"'{marker or 'unknown'}' — removed and regenerating as Veo"
-                    )
-                    dest.unlink(missing_ok=True)
-            if not dest.is_file() or dest.stat().st_size == 0:
-                if real:
-                    extend = previous_uri if mode == "extend" else None
-                    used_mode = mode if mode != "extend" or extend else "image_to_video"
-                    try:
-                        from .providers import render_veo_take
-                        remote_uri = None
-                        for wait in (0, 30, 60, 120):
-                            if wait:
-                                print(f"[veo] shot {shot.index} take {take_index} rate limited, waiting {wait}s", flush=True)
-                                time.sleep(wait)
-                            try:
-                                remote_uri = render_veo_take(
-                                    veo, storage, budget,
-                                    prompt=motion_prompt(treatment, shot, take_index, used_mode),
-                                    dest=dest,
-                                    remote=f"gs://{settings.GCS_BUCKET}/cinematic/{out.name}/{shot.index}-{take_index}/",
-                                    shot_id=f"cine-{shot.index}-{take_index}",
-                                    seed=seed, first=str(first),
-                                    last=str(last_path) if used_mode == "first_last" and last_path else None,
-                                    extend=extend,
-                                )
-                                break
-                            except RateLimitExhausted:
-                                remote_uri = None
-                        if not remote_uri:
-                            raise RateLimitExhausted("veo", settings.PROMO_VEO_MODEL, f"cine-{shot.index}-{take_index}", 4, "429")
-                        source = "veo"
-                        mode = used_mode
-                        _write_take_provenance(dest, "veo")
-                    except BudgetExhausted as exc:
-                        # Budget exhausted in production: record and skip. Never simulate.
-                        state["notes"].append(f"shot {shot.index} take {take_index} stopped at the cap: {exc}")
-                        continue  # no simulated footage in production
-                    except Exception as exc:
-                        # Production failure: do not simulate. Record and skip.
-                        state["notes"].append(
-                            f"shot {shot.index} take {take_index} failed: "
-                            f"{type(exc).__name__}: {str(exc)[:200]}"
-                        )
-                        continue  # no simulated footage in production
-                else:
-                    if glass:
-                        media.glass_study(dest, seed, shot, len(treatment.shots), state["selected_concept"])
-                    else:
-                        media.simulate_take(dest, seed + state["selected_concept"] * 29)
-                    _write_take_provenance(dest, "simulated")
-            elif real:
-                # The pre-check above already removed any file without a "veo"
-                # provenance marker, so an existing file here is a real take.
-                source = "veo"
-            window = media.best_window(dest, shot.duration)
-            takes.append({
-                "index": take_index, "src": relative, "seed": seed, "mode": mode, "source": source,
-                "remote_uri": remote_uri, "motion_score": window["score"],
-                "window_start": window["start"], "window_end": window["end"],
-                "source_duration": window["source_duration"], "used_full_clip": False,
-            })
-
-        # Task 4: Run video evaluation with VideoCritic in production mode
-        bible_data = state.get("production_bible") or {}
-        gemini_for_eval = None
-        if real:
-            try:
-                from .providers import client as _make_client
-                gemini_for_eval = _make_client(settings.PROMO_GEMINI_LOCATION)
-            except Exception:
-                pass
-        if real and gemini_for_eval is not None:
-            for take_item in takes:
-                take_path = out / take_item["src"]
-                if take_path.is_file():
-                    try:
-                        frame_paths, frame_times = _extract_take_frames(take_path, out, take_item["index"], shot.index)
-                        eval_result = _evaluate_take_with_critic(
-                            take_path, frame_paths, frame_times, shot.index,
-                            shot.action[:100], bible_data, gemini_for_eval, budget,
-                        )
-                        take_item["ai_evaluation"] = eval_result
-                    except Exception as exc:
-                        state.setdefault("notes", []).append(
-                            f"take {shot.index}/{take_item['index']} evaluation skipped: {type(exc).__name__}"
-                        )
-
-        # ── Take-level correction loop (production only) ─────────────────────
-        # When every evaluated take for this shot has critical defects, run the
-        # CorrectionEngine on the best one and regenerate a single corrected
-        # take with a revised prompt. The loop is bounded: one correction
-        # attempt per shot, and only while the budget allows it. A take that
-        # still fails after the correction is left unapproved — the ranking
-        # below will sink it, and the human gate decides.
-        if real and takes and gemini_for_eval is not None:
-            try:
-                _correct_failed_takes(
-                    out, state, treatment, shot, takes, veo, storage, budget,
-                    gemini_for_eval, first, last_path, position, previous_uri,
-                )
-            except Exception as exc:
-                state.setdefault("notes", []).append(
-                    f"take correction for shot {shot.index} failed: {type(exc).__name__}: {str(exc)[:200]}"
-                )
-
-        # Rank takes: AI evaluation first when available, motion score as fallback.
-        # Takes with critical defects from evaluation are never ranked top.
-        def _take_rank_key(item: dict) -> tuple:
-            ev = item.get("ai_evaluation") or {}
-            if ev.get("critical_defects"):
-                # critical defects sink the take to the bottom (highest tier)
-                return (2, -float(ev.get("overall_score", 0)), -item["motion_score"], -item["index"])
-            if ev.get("overall_score") is not None and ev.get("overall_score", 0) > 0:
-                # AI evaluation drives ranking (tier 0, best); motion score breaks ties
-                return (0, -float(ev["overall_score"]), -item["motion_score"], -item["index"])
-            # No evaluation: motion score only (simulation or unavailable critic)
-            return (1, -item["motion_score"], -item["index"])
-
-        if not takes:
-            # Every take failed in production mode. Record and re-raise a clear
-            # error — never fabricate a take or silently fall back to simulation.
-            state.setdefault("notes", []).append(
-                f"shot {shot.index}: no takes succeeded; production cannot continue without footage"
-            )
-            rows.append({"index": shot.index, "hero": shot.hero, "takes": []})
-            continue
-
-        ranked = sorted(takes, key=_take_rank_key)
-        top = ranked[0]["index"]
-        for item in takes:
-            item["rank"] = next(rank for rank, row in enumerate(ranked, 1) if row["index"] == item["index"])
-            item["top"] = item["index"] == top
-        if mode_note := next((item for item in takes if item["mode"] == "extend"), None):
-            mode_note["extend_note"] = "Extend uses the highest-ranked previous take available at generation time."
-        rows.append({"index": shot.index, "hero": shot.hero, "takes": takes})
-        best = next(item for item in takes if item["top"])
-        previous_uri = None
-        if best.get("remote_uri") and _eligible(best, real):
-            previous_uri = best["remote_uri"]
+    ledger = local_ledger(out, real)
+    rows = state["takes"] or []
     state["takes"] = rows
-
-    # In production, any shot with zero takes is a hard failure.
-    if real:
-        empty = [row["index"] for row in rows if not row["takes"]]
-        if empty:
-            raise CinematicError(
-                f"shots {empty} have no successful Veo takes; production cannot proceed. "
-                "Check the notes in job_state.json for per-take failure reasons."
-            )
-
-
-def _correct_failed_takes(
-    out: Path, state: dict, treatment: "Treatment", shot, takes: list[dict],
-    veo, storage, budget: Budget, gemini, first: Path, last_path: Path | None,
-    position: int, previous_uri: str | None,
-) -> None:
-    """
-    Regenerate one corrected take when all evaluated takes have critical defects.
-
-    Bounded: a single correction attempt per shot. Uses the CorrectionEngine
-    to build the revised prompt, renders one new Veo take, evaluates it, and
-    appends it to the takes list. Never fabricates a take; on failure the shot
-    keeps only its existing (rejected) takes for the human gate.
-    """
-    evaluated = [t for t in takes if (t.get("ai_evaluation") or {}).get("overall_score")]
-    if not evaluated:
-        return  # nothing was evaluated (critic unavailable) — nothing to correct
-    best = max(evaluated, key=lambda t: (t.get("ai_evaluation") or {}).get("overall_score", 0))
-    best_eval = best.get("ai_evaluation") or {}
-    if not best_eval.get("critical_defects"):
-        return  # the best take is acceptable — no correction needed
-
-    from .intelligence.models import (
-        CorrectionDirective,
-        CriterionScore,
-        EvaluationResult,
-        ProductionBible,
-        ShotSpec,
-    )
-    from .intelligence.roles import CorrectionEngine
-
-    bible_data = state.get("production_bible") or {}
-    try:
-        bible = ProductionBible.model_validate(bible_data)
-    except Exception:
-        bible = None
-
-    # Build a ShotSpec for the correction engine
-    correction_shot = ShotSpec(
-        shot_id=f"shot-{shot.index:02d}", index=shot.index,
-        start_sec=shot.start, duration_sec=shot.duration,
-        narrative_purpose=f"Correction for shot {shot.index}: {shot.action[:120]}",
-        emotional_intention="corrected intent", beat=shot.section,
-        subject=shot.action[:80], subject_action=shot.action[:80],
-        environment="from the treatment", composition="rule of thirds",
-        shot_size="medium", camera_angle="eye_level",
-        lens_characteristics="35mm equivalent", camera_movement="motivated move",
-        lighting_design="motivated practical source", color_palette="brand aligned",
-        start_frame_description="opens", end_frame_description="settles",
-        negative_constraints=["text", "watermarks", "identifiable faces"],
-    )
-
-    evaluation = EvaluationResult(
-        asset_id=f"take-{shot.shot_id if hasattr(shot, 'shot_id') else f'shot-{shot.index:02d}'}",
-        asset_type="take",
-        evaluator="take_correction",
-        criteria=[CriterionScore(
-            criterion="visual_artifacts",
-            score=max(0, min(10, int(best_eval.get("overall_score", 0) / 10))),
-            evidence=str(best_eval.get("evaluator", ""))[:200],
-            critical_defect=True,
-        )],
-        overall_score=float(best_eval.get("overall_score", 0)),
-        critical_defects=list(best_eval.get("critical_defects", []))[:5],
-        approval_decision=False,
-    )
-
-    engine = CorrectionEngine()
-    directive = engine(evaluation, correction_shot, bible, attempt=1, max_attempts=2,
-                       client=gemini, budget=budget) if bible is not None else CorrectionDirective(
-        asset_id=evaluation.asset_id,
-        defect_description="; ".join(evaluation.critical_defects),
-        defect_origin="prompt",
-        preserve_constraints=correction_shot.negative_constraints,
-        revised_prompt=(
-            f"{shot.action} Fix only these defects: "
-            f"{'; '.join(evaluation.critical_defects)}. "
-            "Keep every other creative element unchanged."
-        ),
-        attempt_number=1,
-    )
-
-    state.setdefault("notes", []).append(
-        f"shot {shot.index}: take correction triggered — defects: "
-        f"{', '.join(evaluation.critical_defects[:3])}"
-    )
-    if directive.escalate_to_human:
-        state.setdefault("notes", []).append(
-            f"shot {shot.index}: {directive.escalation_reason}"
-        )
-        return
-
-    revised_prompt = directive.revised_prompt or motion_prompt(treatment, shot, 1, "image_to_video")
-    # Append correction guidance to the base motion prompt
-    revised_prompt = (
-        f"{revised_prompt} Corrected take: fix only — "
-        f"{directive.defect_description[:200]}. "
-        "Preserve subject identity, lighting, and camera language."
-    )
-
-    correction_index = (max(t["index"] for t in takes) if takes else 0) + 1
-    relative = f"takes/shot-{shot.index:02d}-t{correction_index}.mp4"
-    dest = out / relative
-    seed = seed_for(int(state["request"]["seed"]), shot.index, correction_index)
-    try:
-        from .providers import render_veo_take
-        remote = f"gs://{settings.GCS_BUCKET}/cinematic/{out.name}/{shot.index}-{correction_index}-fix/"
-        remote_uri = render_veo_take(
-            veo, storage, budget,
-            prompt=revised_prompt, dest=dest, remote=remote,
-            shot_id=f"cine-{shot.index}-{correction_index}-fix",
-            seed=seed, first=str(first),
-            last=str(last_path) if last_path and last_path.is_file() else None,
-            extend=None,
-        )
-        _write_take_provenance(dest, "veo")
-        window = media.best_window(dest, shot.duration)
-        new_take = {
-            "index": correction_index, "src": relative, "seed": seed,
-            "mode": "corrected", "source": "veo", "remote_uri": remote_uri,
-            "motion_score": window["score"],
-            "window_start": window["start"], "window_end": window["end"],
-            "source_duration": window["source_duration"], "used_full_clip": False,
-        }
-        # Evaluate the corrected take with the same critic
-        frame_paths, frame_times = _extract_take_frames(dest, out, correction_index, shot.index)
-        eval_result = _evaluate_take_with_critic(
-            dest, frame_paths, frame_times, shot.index, shot.action[:100],
-            bible_data, gemini, budget,
-        )
-        new_take["ai_evaluation"] = eval_result
-        takes.append(new_take)
-        state.setdefault("notes", []).append(
-            f"shot {shot.index}: corrected take {correction_index} generated "
-            f"(score {eval_result.get('overall_score', 0)})"
-        )
-    except BudgetExhausted:
-        state.setdefault("notes", []).append(
-            f"shot {shot.index}: correction skipped — budget cap reached"
-        )
-    except Exception as exc:
-        state.setdefault("notes", []).append(
-            f"shot {shot.index}: correction take failed: {type(exc).__name__}: {str(exc)[:200]}"
-        )
-
-
-def _extract_take_frames(video_path: Path, out: Path, take_index: int, shot_index: int) -> tuple[list[Path], list[float]]:
-    """Extract 5 frames from a video take at evenly spaced timestamps using FFmpeg."""
-    from vidgen.utils.media import base, probe, run
-
-    try:
-        info = probe(str(video_path))
-        duration = float(info.get("video_duration") or info.get("duration") or 8.0)
-    except Exception:
-        duration = 8.0
-
-    fractions = (0.08, 0.25, 0.50, 0.75, 0.92)
-    frame_dir = out / "takes" / "frames"
-    frame_dir.mkdir(parents=True, exist_ok=True)
-    frame_paths: list[Path] = []
-    frame_times: list[float] = []
-    for label, frac in enumerate(fractions):
-        t = duration * frac
-        dest = frame_dir / f"shot-{shot_index:02d}-t{take_index}-f{label}.jpg"
-        try:
-            run(base("-ss", f"{t:.3f}", "-i", str(video_path), "-frames:v", "1",
-                     "-vf", "scale=640:-2", "-threads", "1", str(dest)))
-            if dest.is_file() and dest.stat().st_size > 0:
-                frame_paths.append(dest)
-                frame_times.append(round(t, 3))
-        except Exception:
-            pass  # skip frames that can't be extracted
-    return frame_paths, frame_times
-
-
-def _evaluate_take_with_critic(
-    video_path: Path,
-    frame_paths: list[Path],
-    frame_times: list[float],
-    shot_index: int,
-    shot_action: str,
-    bible_data: dict,
-    client,
-    budget: Budget,
-) -> dict:
-    """Evaluate a Veo take with the VideoCritic from the intelligence layer."""
-    try:
-        from .intelligence.pipeline_bridge import evaluate_take
-        result = evaluate_take(
-            video_path, frame_paths, frame_times, shot_index, shot_action, bible_data,
-            client=client, budget=budget,
-        )
-        return {
-            "overall_score": result.get("overall_score", 0),
-            "approval_decision": result.get("approval_decision", False),
-            "critical_defects": result.get("critical_defects", []),
-            "evaluator": result.get("evaluator", ""),
-        }
-    except Exception as exc:
-        return {
-            "overall_score": 0,
-            "approval_decision": False,
-            "critical_defects": [],
-            "evaluator": f"evaluation_failed:{type(exc).__name__}",
-        }
+    story = state["request"]["story"].lower()
+    glass = not real and state.get("autonomous") and "glass" in story and any(
+        word in story for word in ("vessel", "blow", "molten"))
+    journal = Journal(out)
+    for position, shot in enumerate(treatment.shots):
+        journal.active()
+        if position < len(rows):
+            row = rows[position]
+            if row["index"] != shot.index:
+                raise CinematicError("take checkpoint order changed")
+            if row.get("complete"):
+                best = next((t for t in row["takes"] if t["top"] and _eligible(t, real)), None)
+                if best is None:
+                    raise NoAcceptedTake(shot.index, len(row["attempts"]))
+                previous_uri = best.get("remote_uri")
+                continue
+        else:
+            row = {"index": shot.index, "hero": shot.hero, "takes": [], "attempts": [], "complete": False}
+            rows.append(row)
+        if "attempts" not in row:
+            raise CinematicError("legacy take lacks review history, use a fresh directory")
+        takes, attempts = row["takes"], row["attempts"]
+        first = out / f"keyframes/shot-{shot.index:02d}-c{picks[shot.index]}.jpg"
+        nxt = treatment.shots[position+1] if position+1 < len(treatment.shots) else None
+        last = out / f"keyframes/shot-{nxt.index:02d}-c{picks[nxt.index]}.jpg" if nxt else None
+        target = (2 if glass else take_count(shot)) if not real else (2 if shot.hero else 1)
+        deadline = time.monotonic() + settings.VEO_TIMEOUT_SECONDS
+        alternatives = [out / c["src"] for c in state["keyframes"][position]["candidates"]
+                        if c["index"] != picks[shot.index] and _eligible(c, real)]
+        while len(attempts) < max(target, 5) and time.monotonic() < deadline:
+            journal.active()
+            accepted = [t for t in takes if _eligible(t, real)]
+            if accepted and len(attempts) >= target:
+                break
+            index = len(attempts) + 1
+            repair = bool(attempts and not accepted)
+            mode = generation_mode(shot,index,has_next=last is not None,has_previous=bool(previous_uri))
+            if real and mode != "image_to_video":
+                rate, samples = ledger.estimate(state["direction"]["genre"], settings.PROMO_VEO_MODEL,
+                                                "critic-v1.txt", mode)
+                if samples >= 10 and rate < .5:
+                    state["notes"].append(f"shot {shot.index} changed {mode} after {samples} weighted poor outcomes")
+                    mode = "image_to_video"
+            reference = first
+            strategy = "candidate"
+            prompt = motion_prompt(treatment, shot, index, mode)
+            if repair:
+                rung = min(len(attempts), 4)
+                strategy, instruction = [
+                    ("rewrite", "Make one action legible through clear anticipation and follow-through."),
+                    ("reference", "Anchor the motion to the supplied alternate composition."),
+                    ("reframe", "Lock the camera and widen the frame to keep the entire action visible."),
+                    ("redesign", "Stage the same beat as a single unbroken insert of its essential action."),
+                ][rung-1]
+                if strategy == "reference":
+                    if not alternatives:
+                        break
+                    reference = alternatives[0]
+                    candidate = next(c for c in state["keyframes"][position]["candidates"] if out / c["src"] == reference)
+                    if digest(reference) != candidate["sha256"]:
+                        raise CinematicError("alternate reference changed")
+                mode = "image_to_video"
+                guidance = (Path(__file__).parent / "prompts/correction-v1.txt").read_text()
+                prompt = motion_prompt(treatment,shot,1,mode) + "\n" + guidance.format(
+                    defect=attempts[-1]["reason"][:500], strategy=instruction)
+            seed = seed_for(int(state["request"]["seed"]),shot.index,index)
+            refs = [reference] + ([last] if mode == "first_last" and last else [])
+            key = fingerprint([state["dependency_hash"],prompt,mode,[digest(p) for p in refs],previous_uri])
+            if sum(a["strategy_hash"] == key for a in attempts) >= 2:
+                break
+            relative = f"takes/shot-{shot.index:02d}-t{index}.mp4"
+            dest = out / relative
+            remote_uri = None
+            source = "veo" if real else "simulation"
+            attempt = dict(index=index, generation_mode=mode, strategy=strategy, strategy_hash=key, seed=seed,
+                           source=source, src=relative, reference_hashes=[digest(p) for p in refs],
+                           model=settings.PROMO_VEO_MODEL if real else "local-simulation")
+            if real:
+                remote_uri = render_veo_take(
+                    veo, storage, budget, prompt=prompt, dest=dest,
+                    remote=f"gs://{settings.GCS_BUCKET}/cinematic/{state['production_id']}/{shot.index}-{index}/",
+                    shot_id=f"cine-{shot.index}-{index}", seed=seed,
+                    first=str(reference), last=str(last) if mode == "first_last" else None,
+                    extend=previous_uri if mode == "extend" else None)
+                _write_take_provenance(dest, "veo")
+            elif not dest.exists() or _read_take_provenance(dest) != "simulated":
+                if dest.exists():
+                    dest.rename(dest.with_suffix(f".{uuid.uuid4().hex}.incomplete"))
+                if glass:
+                    media.glass_study(dest, seed, shot, len(treatment.shots), state["selected_concept"])
+                else:
+                    media.simulate_take(dest, seed + state["selected_concept"] * 29)
+                _write_take_provenance(dest, "simulated")
+            attempt["sha256"] = digest(dest)
+            try:
+                window = media.best_window(dest, shot.duration)
+            except (CinematicError, IntegrityError) as exc:
+                attempt.update(reason=str(exc), eligible=False)
+            else:
+                item = dict(**attempt, mode=mode, remote_uri=remote_uri, motion_score=window["score"],
+                            window_start=window["start"], window_end=window["end"],
+                            source_duration=window["source_duration"], used_full_clip=False)
+                if real:
+                    context = {"brief":state["request"]["story"], "intent":shot.model_dump(),
+                               "subjects":state["production_bible"]["subjects"],
+                               "style":state["production_bible"]["visual_identity"],
+                               "neighbors":[s.action for s in treatment.shots[max(0,position-1):position+2]]}
+                    item["ai_evaluation"] = inspect_video(dest,context,refs,critic,budget,
+                        hero=shot.hero,threshold=state["direction"]["threshold"])
+                review = item.get("ai_evaluation", {})
+                attempt.update(eligible=_eligible(item,real), reason=" ".join(review.get("directives", [])))
+                takes.append(item)
+            attempts.append(attempt)
+            _save(out,state,budget,f"shot/{shot.index}/attempt/{index}")
+        takes.sort(key=lambda t: (not _eligible(t,real),-t.get("ai_evaluation",{}).get("overall_score",0),
+                                 -t["motion_score"],t["index"]))
+        for rank, item in enumerate(takes,1):
+            item.update(rank=rank,top=rank == 1 and _eligible(item,real))
+        row["complete"] = True
+        ledger.save([Outcome(production=state["production_id"],shot=shot.index,attempt=a["index"],
+                             genre=state["direction"]["genre"],model=a["model"], rubric="critic-v1.txt",
+                             mode=a.get("generation_mode","image_to_video"),
+                             approved=a["eligible"],evidence="unverified" if real else "simulation",
+                             observed=time.time()) for a in attempts])
+        _save(out,state,budget,f"shot/{shot.index}/review")
+        if not takes or not takes[0]["top"]:
+            raise NoAcceptedTake(shot.index,len(attempts))
+        previous_uri = takes[0]["remote_uri"]
 
 
 def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
@@ -1029,8 +785,10 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
     score_path, music_note = _music(work, state, real, budget, treatment)
     voice_path = _voice(work, state, real, budget, request) if request.voiceover else None
     seconds = float(request.duration)
-    _mix, sound_log = media.build_soundtrack(treatment.sound_plan, request.tone, seconds, work, score_path, voice_path)
-    mix = media.add_whooshes(treatment.sound_plan, treatment, _mix, work)
+    mix, sound_log = media.build_soundtrack(treatment.sound_plan, request.tone + " " + state["direction"]["sound"],
+        seconds, work, score_path, voice_path, stems=request.stems, cuts=media.whoosh_cuts(treatment))
+    if voice_path:
+        media.captions(out, state["voice"]["line"], sound_log["voice_window"])
     sound_log["whooshes_at_sec"] = media.whoosh_cuts(treatment)
     sound_log.update(music_note)
     state["music"] = sound_log
@@ -1040,6 +798,24 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
         "final_16x9.mp4": ((1920, 1080), False, 1.12),
         "final_9x16.mp4": ((1080, 1920), False, 1.0),
     }
+    if request.square:
+        outputs["final_1x1.mp4"] = ((1080,1080), False, 1.0)
+    from .intelligence.models import EditDecision, EditDecisionList
+    edits = []
+    cursor = 0
+    for shot in treatment.shots:
+        take = _chosen_take(state, shot.index, picks[shot.index])
+        if (round(shot.start * 24) != cursor or take["window_end"] > take["source_duration"]
+            or abs(take["window_end"] - take["window_start"] - shot.duration) > .002):
+            raise CinematicError("invalid edit bounds")
+        cursor = round((shot.start+shot.duration)*24)
+        edits.append(EditDecision(shot_index=shot.index, asset_id=take["sha256"], clip_in_sec=take["window_start"],
+            clip_out_sec=take["window_end"], timeline_in_sec=shot.start, timeline_out_sec=cursor/24,
+            motivation=shot.intent or shot.role))
+    timeline = EditDecisionList(decisions=edits, target_duration_sec=seconds, pacing_notes=state["direction"]["reason"])
+    if cursor != seconds * 24:
+        raise CinematicError("invalid edit duration")
+    write_json(out/"edit.json", timeline.model_dump())
     decisions = []
     for name, (canvas, letterbox, zoom) in outputs.items():
         title = work / f"title-{name}.png"
@@ -1047,12 +823,15 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
             media.render_title_card(request, canvas, title)
         pieces = []
         piece_dir = work / name.replace(".mp4", "")
-        for shot in treatment.shots:
+        for shot, edit in zip(treatment.shots, timeline.decisions, strict=True):
+            Journal(out).active()
+            if not real and state.get("autonomous") and "glass" in request.story.lower():
+                shot = shot.model_copy(update={"focal_x":.5, "focal_y":.5})
             take = _chosen_take(state, shot.index, picks[shot.index])
             piece = piece_dir / f"shot-{shot.index:02d}.mp4"
             media.render_piece(
                 out / take["src"], piece, shot,
-                {"start": take["window_start"], "end": take["window_end"]},
+                {"start": edit.clip_in_sec, "end": edit.clip_out_sec},
                 canvas=canvas, focal_zoom=zoom, letterbox=letterbox,
                 title=title if title.is_file() and shot.index == treatment.shots[-1].index else None,
             )
@@ -1060,6 +839,7 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
             if name == "master.mp4":
                 decisions.append({
                     "index": shot.index, "hero": shot.hero, "source": take["source"],
+                    "asset_id": take["sha256"], "scene":shot.scene, "track":"picture", "transition":"cut",
                     "first": round(shot.start * 24), "end": round((shot.start + shot.duration) * 24),
                     "action": shot.action, "source_sha256": take["sha256"], "src": take["src"],
                     "selected_take": take["index"], "selected_rank": take["rank"],
@@ -1070,16 +850,24 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
                     "focal": [shot.focal_x, shot.focal_y], "motion_score": take["motion_score"],
                 })
         media.assemble(pieces, mix, out / name, seconds)
+    if request.burn_captions:
+        media.burn_captions(out)
     state["decisions"] = decisions
-    _write_measurements(out, state, real)
+    _write_measurements(out, state, real, budget)
+    state["delivery"] = {name:digest(out / name) for name in _files(out)
+                         if name.endswith((".mp4",".vtt",".srt")) or name in ("quality_report.json","timeline.json","edit.json")}
+    for name in sound_log["stems"]:
+        state["delivery"][f"finish/{name}"] = digest(work/name)
     _write_cost(out, state, budget, real)
-    _save(out, state, budget)
+    _save(out, state, budget, "final_review")
 
 
 def _music(work: Path, state: dict, real: bool, budget: Budget, treatment: Treatment):
     note = {"music_generator": None, "music_fallback": "bundled CC0 library"}
     if not real:
         note["music_fallback"] = "simulation uses the bundled CC0 library; a music model is not called"
+        return None, note
+    if not settings.CINEMATIC_MUSIC_MODEL:
         return None, note
     from .providers import choose_music_model, client, generate_score, list_model_names
     try:
@@ -1108,17 +896,20 @@ def _music(work: Path, state: dict, real: bool, budget: Budget, treatment: Treat
 
 
 def _voice(work: Path, state: dict, real: bool, budget: Budget, request: CinematicRequest):
-    from vidgen.promo.voice import local_line
+    from vidgen.utils.audio import local_line
 
-    line = " ".join(request.story.replace("\n", " ").split()[:18])
+    from .schema import first_sentence
+    line = first_sentence(request.story) + "."
+    if len(line.split()) > max(3, int(request.duration * 2)):
+        raise CinematicError("narration exceeds the available speech window")
     dest = work / "voice.wav"
     if real:
         try:
             from google.cloud import texttospeech
-            from vidgen.promo.voice import _voice_catalog
+
             from vidgen.utils.retry import call_with_retry
 
-            name = _voice_catalog("en-US")[0]
+            name = settings.TTS_VOICE
 
             def _speak():
                 client = texttospeech.TextToSpeechClient()
@@ -1138,15 +929,15 @@ def _voice(work: Path, state: dict, real: bool, budget: Budget, request: Cinemat
             state["voice"] = {"source": name, "style": settings.PROMO_STYLE_DIRECTION, "line": line}
             return dest
         except Exception as exc:
-            state["notes"].append(f"cloud voice unavailable ({type(exc).__name__}); local speech used")
+            raise CinematicError("required cloud voice unavailable") from exc
     local_line(line, dest, "en-US", profile_id=1)
     state["voice"] = {"source": "local_espeak", "style": settings.PROMO_STYLE_DIRECTION, "line": line}
     return dest
 
 
 def _upscale_note(real: bool) -> dict:
-    if not real:
-        return {"applied": False, "reason": "simulation does not call an upscale model"}
+    if not real or not settings.CINEMATIC_UPSCALE_MODEL:
+        return {"applied": False, "reason": "upscale not requested"}
     from .providers import choose_upscale_model, client, list_model_names
     try:
         model = choose_upscale_model(list_model_names(client(settings.GOOGLE_CLOUD_LOCATION)))
@@ -1161,13 +952,14 @@ def _upscale_note(real: bool) -> dict:
     }
 
 
-def _write_measurements(out: Path, state: dict, real: bool) -> None:
+def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> None:
     master = out / "master.mp4"
     measured = media.measure_master(master)
     opening = media.span_measurement(master, 0, 3, out / "finish" / "span-open.mp4")
     closing_start = max(0.0, measured["duration_sec"] - 3)
     closing = media.span_measurement(master, closing_start, 3, out / "finish" / "span-close.mp4")
-    failures = []
+    from vidgen.utils.media import temporal_faults
+    failures = temporal_faults(master)
     if abs(measured["duration_sec"] - state["request"]["duration"]) > 0.25:
         failures.append(f"duration {measured['duration_sec']}s is outside 0.25s of {state['request']['duration']}s")
     if abs(measured["audio_loudness_lufs"] + 14) > 1:
@@ -1180,10 +972,14 @@ def _write_measurements(out: Path, state: dict, real: bool) -> None:
             failures.append(f"shot {row['index']} window {length}s is outside 1.5-4s")
         if row["source_duration"] - length < 0.5:
             failures.append(f"shot {row['index']} window is the full clip")
-    if state.get("autonomous"):
+    if measured["channels"] != 2 or (measured["width"], measured["height"]) != (1920,1080):
+        failures.append("expected stereo 1080p master")
+    if state["decisions"]:
         evidence = export_evidence(master, state["decisions"], state["request"]["duration"] * 24,
                                    out / "contact_sheet.jpg")
         failures.extend(evidence["failures"])
+        evidence.update(audio=state["music"], render=dict(fps=24,letterbox=state["request"]["letterbox"]),
+                        tracks=["picture","ambience","music","effects"] + (["voice"] if state.get("voice") else []))
         write_json(out / "timeline.json", evidence)
         from vidgen.utils.media import base, run
         run(base("-ss", "0.5", "-i", str(master), "-frames:v", "1", "-vf", "scale=900:-2",
@@ -1194,14 +990,42 @@ def _write_measurements(out: Path, state: dict, real: bool) -> None:
         "master": measured,
         "letterbox": bool(state["request"]["letterbox"]),
         "frame_interpolation": "not applied; source clips are already 24 fps",
-        "stabilization": "not applied; finishing did not measure a warp spike that required a repair",
+        "stabilization": "not applied, warp remains unverified",
         "grade": "source colors preserved during framing and assembly",
         "upscale": state["upscale"],
         "shots": state["decisions"],
+        "provenance": "provider originals retained, metadata survival unverified" if real else "simulation",
+        "notes":state["notes"],
         "opening_3s": opening,
         "closing_3s": closing,
         "statement": "These are measurements. They do not say whether the film works.",
     }
+    quality["unverified_gates"] = ["rights and policy", "critic calibration", "essential brief fulfillment"]
+    variants = {}
+    for name, expected in {"final_16x9.mp4":(1920,1080),"final_9x16.mp4":(1080,1920),
+                           "final_1x1.mp4":(1080,1080),"captioned.mp4":(1920,1080)}.items():
+        if name == "final_1x1.mp4" and not state["request"].get("square"):
+            continue
+        if name == "captioned.mp4" and not state["request"].get("burn_captions"):
+            continue
+        path = out / name
+        info = media.probe(str(path))
+        failures.extend(f"{name} {problem}" for problem in temporal_faults(path))
+        if ((info["width"],info["height"]) != expected or info["channels"] != 2
+            or info["fps"] != 24 or abs(info["video_duration"] - state["request"]["duration"]) > .1
+            or abs(info["audio_duration"] - info["video_duration"]) > .1):
+            failures.append(f"{name} stream mismatch")
+        variants[name] = dict(**info,sha256=digest(path))
+    quality["variants"] = variants
+    if real and not failures:
+        from .providers import client
+        from .intelligence.review import review_cut
+        reviews = review_cut(master, state, client(settings.PROMO_GEMINI_LOCATION), budget)
+        quality["reviews"] = reviews
+        if not reviews or not all(r["approval_decision"] for r in reviews):
+            failures.append("final review rejected or incomplete")
+    else:
+        quality["unverified_gates"].append("multimodal final review")
     media.write_json(out / "quality_report.json", quality)
     (out / "qa_report.md").write_text(_qa(state, quality, real), encoding="utf-8")
 
@@ -1247,10 +1071,10 @@ def _set_picks(out: Path, state: dict, field: str, picks: dict[int, int], downst
     previous = state.get(field)
     normalized = {str(key): value for key, value in picks.items()}
     if previous is not None and {int(key): int(value) for key, value in previous.items()} != picks:
+        state.pop("delivery",None)
         state["takes"] = None
         state["take_picks"] = None
-        shutil.rmtree(out / downstream, ignore_errors=True)
-        shutil.rmtree(out / "finish", ignore_errors=True)
+        _archive(out, downstream, "finish")
     state[field] = normalized
 
 
@@ -1328,14 +1152,15 @@ def _files(out: Path) -> dict:
     names = (
         "concepts.json", "concepts.md", "review_board.html", "cost_report.json",
         "treatment.json", "treatment.md", "quality_report.json", "qa_report.md",
+        "edit.json", "captions.srt", "captions.vtt", "captioned.mp4", "final_1x1.mp4",
         "master.mp4", "final_16x9.mp4", "final_9x16.mp4", "timeline.json", "contact_sheet.jpg", "thumbnail.jpg",
     )
     return {name: str(out / name) for name in names if (out / name).is_file()}
 
 
-def _save(out: Path, state: dict, budget: Budget | None = None) -> None:
+def _save(out: Path, state: dict, budget: Budget | None = None, stage: str = "checkpoint") -> None:
     if budget is not None:
         state["budget_events"] = list(budget.events)
     if state.get("treatment"):
         media.write_json(out / "treatment.json", state["treatment"])
-    write_json(out / "job_state.json", {key: value for key, value in state.items() if not str(key).startswith("_")})
+    Journal(out).checkpoint(state, stage)

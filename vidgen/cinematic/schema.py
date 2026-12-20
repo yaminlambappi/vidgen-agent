@@ -7,13 +7,12 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from vidgen.config import settings
+from vidgen.config import settings, PLANNING
 
-VEO_CLIP_SECONDS = 8
+VEO_CLIP_SECONDS = PLANNING["seconds"]
 MIN_WINDOW = 1.5
 MAX_WINDOW = 4.0
-MIN_DURATION = 30
-MAX_DURATION = 60
+MIN_DURATION = 5
 CANDIDATES_PER_SHOT = 4
 TAKES_PER_SHOT = 4
 HERO_TAKES = 6
@@ -39,8 +38,7 @@ LIKENESS_RE = re.compile(
     re.I,
 )
 REFERENCES = (
-    "Principles only. Nolan: tension from editing, tactile realism, scale. "
-    "Cameron: epic scale with a human anchor, light contrast, detail. "
+    "Set shot scale, pace and lighting by the subject and emotional beat. "
     "Do not copy a scene, character, costume, line, or score from any film."
 )
 NEGATIVE = (
@@ -57,12 +55,15 @@ class CinematicError(ValueError):
 
 class CinematicRequest(BaseModel):
     company: str = Field(default="", max_length=80)
-    story: str = Field(min_length=20, max_length=2000)
+    story: str = Field(min_length=1, max_length=2000)
     tone: str = Field(min_length=2, max_length=160)
-    duration: int
+    duration: int = Field(strict=True)
     url: str = ""
     cta: str = ""
     logo: str = ""
+    square: bool = False
+    stems: bool = False
+    burn_captions: bool = False
     voiceover: bool = False
     letterbox: bool = True
     seed: int = 0
@@ -130,6 +131,9 @@ class ShotPlan(BaseModel):
     duration: float
     section: str
     role: str
+    scene: int = 1
+    intent: str = ""
+    bible_refs: list[str] = Field(default_factory=list)
     hero: bool = False
     continuity: str = "cut"
     focal_x: float
@@ -148,8 +152,8 @@ class Treatment(BaseModel):
 
 
 def validate_duration(duration: int) -> int:
-    if isinstance(duration, bool) or not isinstance(duration, int) or not MIN_DURATION <= duration <= MAX_DURATION:
-        raise CinematicError(f"duration must be an integer from {MIN_DURATION} to {MAX_DURATION} seconds, got {duration}")
+    if isinstance(duration, bool) or not isinstance(duration, int) or duration < MIN_DURATION:
+        raise CinematicError(f"duration must be an integer of at least {MIN_DURATION} seconds, got {duration}")
     return duration
 
 
@@ -159,6 +163,18 @@ def validate_request(data: dict) -> CinematicRequest:
     except Exception as exc:
         raise CinematicError(str(exc)) from exc
     validate_duration(request.duration)
+    if not request.story.strip(" .!?\n\t"):
+        raise CinematicError("story must describe a subject")
+    if request.burn_captions and not request.voiceover:
+        raise CinematicError("burned captions require narration")
+    if request.logo:
+        from pathlib import Path
+        from PIL import Image
+        logo = Path(request.logo)
+        if not logo.is_file() or logo.stat().st_size > 20_000_000:
+            raise CinematicError("supply a local logo image under 20 MB")
+        with Image.open(logo, formats=["JPEG", "PNG", "WEBP"]) as image:
+            image.verify()
     if request.url and not request.url.startswith(("http://", "https://")):
         raise CinematicError("url must start with http:// or https://")
     assert_no_invented_claims(request.cta, request.story + " " + request.company)
@@ -318,17 +334,13 @@ def offline_concepts(request: CinematicRequest) -> list[Concept]:
 
 
 def concept_prompt(request: CinematicRequest) -> str:
-    return (
-        "Write exactly 5 distinct film concepts for one promotional film. "
-        "Each concept has one emotional idea, one visual device that uses something image models do "
-        "that a physical camera cannot (impossible camera move, match-cut transformation, scale shift, "
-        "dreamlike transition, or light and atmosphere — use each device once), one reveal, and one final image that lingers. "
-        "Use only the client's company name, story, and tone. Do not invent product features, prices, awards, "
-        "testimonials, or a real person's likeness. Do not copy a scene, character, or piece of music. "
-        "Return JSON {concepts: [{index, device, title, emotional_idea, visual_device, reveal, final_image}]}. "
-        f"Devices in order: {', '.join(DEVICES)}. "
-        f"Company: {request.company}. Tone: {request.tone}. Story: {request.story}."
-    )
+    from pathlib import Path
+    import json
+    from .direction import direct
+    return (Path(__file__).parent / "prompts/concepts-v1.txt").read_text() + json.dumps({
+        "story":request.story, "tone":request.tone, "company":request.company,
+        "duration":request.duration, "direction":direct(request).model_dump(), "devices":DEVICES,
+    })
 
 
 def accept_model_concepts(payload: dict, request: CinematicRequest) -> list[Concept]:
@@ -381,11 +393,11 @@ def color_script_for(tone: str) -> str:
     return "A restrained palette, one accent motivated by a practical source, shadows left dark."
 
 
-def allocate_shots(duration: int, bpm: float) -> list[dict]:
+def allocate_shots(duration: int, bpm: float, pace: float = 3.2) -> list[dict]:
     """Shot lengths between 1.5s and 4.0s that sum to the film. Boundaries prefer the beat, then the drop."""
     total = int(duration) * 1000
     lo, hi = 1500, 4000
-    target = 3200
+    target = round(pace * 1000)
     count = max(1, int(round(total / target)))
     while total / count > hi:
         count += 1
@@ -410,9 +422,9 @@ def allocate_shots(duration: int, bpm: float) -> list[dict]:
         raise CinematicError("shot lengths do not sum to the film duration")
     shots = []
     for index in range(len(bounds) - 1):
-        start_ms = bounds[index]
-        length_ms = bounds[index + 1] - start_ms
-        shots.append({"start": start_ms / 1000, "duration": length_ms / 1000})
+        start_frame = round(bounds[index] * settings.FPS / 1000)
+        end_frame = round(bounds[index+1] * settings.FPS / 1000)
+        shots.append({"start": start_frame / settings.FPS, "duration": (end_frame-start_frame) / settings.FPS})
     if abs(sum(shot["duration"] for shot in shots) - duration) > 0.001:
         raise CinematicError("shot lengths do not sum to the film duration")
     return shots
@@ -528,8 +540,8 @@ def build_treatment(request: CinematicRequest, concept: Concept) -> Treatment:
         role = ROLES[(index - 1) % len(ROLES)]
         shot = ShotPlan(
             index=index,
-            start=round(item["start"], 3),
-            duration=round(item["duration"], 3),
+            start=item["start"],
+            duration=item["duration"],
             section=_section_at(item["start"], item["duration"], plan),
             role=role,
             hero=item["start"] <= drop < item["start"] + item["duration"] - 1e-9,
@@ -634,12 +646,13 @@ def plan_cost(n_shots: int, *, lyria: bool = True) -> dict:
     image_usd = float(settings.PROMO_IMAGE_USD)
     gemini_usd = float(settings.PROMO_GEMINI_MAX_USD)
     image_calls = n_shots * CANDIDATES_PER_SHOT
-    gemini_calls = 4
+    gemini_calls = 4 + image_calls + takes + HERO_TAKES + 2
     lyria_usd = float(settings.CINEMATIC_LYRIA_USD) if lyria else 0.0
     veo_cost = veo_seconds * rate
     image_cost = image_calls * image_usd
     gemini_cost = gemini_calls * gemini_usd
     total = veo_cost + image_cost + gemini_cost + lyria_usd
+    reserve = total / 3
     return {
         "shots": n_shots,
         "keyframe_candidates_per_shot": CANDIDATES_PER_SHOT,
@@ -652,10 +665,12 @@ def plan_cost(n_shots: int, *, lyria: bool = True) -> dict:
         "planned_image_usd": round(image_cost, 2),
         "planned_gemini_usd": round(gemini_cost, 2),
         "planned_lyria_usd": round(lyria_usd, 2),
-        "worst_case_usd": round(total, 2),
+        "repair_reserve_usd": round(reserve, 2),
+        "worst_case_usd": round(total + reserve, 2),
         "image_calls": image_calls,
+        "gemini_calls": gemini_calls,
         "note": (
-            "Worst case reserves every keyframe candidate and every Veo take at the configured rates. "
+            "Planning estimate includes candidate reviews and 25% repair allocation. Excludes unverified infrastructure and speech. "
             "It is not an invoice. A call that would pass the cap is refused."
         ),
     }

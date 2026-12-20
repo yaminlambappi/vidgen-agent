@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 from .media import base, probe
 
 
-def digest(path):
+def digest(path: Path | str) -> str:
     h = hashlib.sha256()
     with Path(path).open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -102,7 +102,7 @@ def export_evidence(path, timeline, expected_frames, sheet, fps=24):
             "contact_sheet": sheet.name, "timeline": timeline}
 
 
-def write_json(path, data):
+def write_json(path: Path, data: object) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
     tmp.replace(path)

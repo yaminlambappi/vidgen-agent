@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import math
 
 from PIL import Image, ImageDraw, ImageFont, ImageStat
 
 from vidgen.config import settings
-from vidgen.promo.compositor import ENCODE
-from vidgen.promo.qa import _signalstats_series, measure_frozen_frames
-from vidgen.promo.voice import AUDIO, choose_music, load_sfx_library, loudness
-from vidgen.utils.media import base, probe, run
+from vidgen.utils.media import ENCODE, _signalstats_series, measure_frozen_frames, base, probe, run
+from vidgen.utils.audio import AUDIO, choose_music, load_sfx_library, loudness
 
 from .schema import (
     MAX_WINDOW,
@@ -80,17 +79,15 @@ def rank_stills(measured: list[dict]) -> list[dict]:
 
 
 def simulate_take(path: Path, seed: int, seconds: float = 8.0) -> None:
-    """A moving bar, not a still. Speed changes with the seed so take scores can differ."""
+    """Moving calibration bars remain visible in narrow reframes."""
     hue = int(seed % 360)
     color = _hsl(hue, 0.28, 0.16)
     hex_color = "0x{:02x}{:02x}{:02x}".format(*color)
-    speed = 28 + int(seed % 9) * 16
+    speed = 52 + int(seed % 9) * 12
     path.parent.mkdir(parents=True, exist_ok=True)
     run(base(
-        "-f", "lavfi", "-i", f"color=c={hex_color}:s={SIM_SIZE[0]}x{SIM_SIZE[1]}:r={FPS}:d={seconds:.3f}",
-        "-f", "lavfi", "-i", f"color=c=white:s=42x{SIM_SIZE[1]}:r={FPS}:d={seconds:.3f}",
-        "-filter_complex",
-        f"[0][1]overlay=x='mod(t*{speed}\\,W-42)':y=0:format=auto,format=yuv420p[v]",
+        "-f", "lavfi", "-i", f"color=c={hex_color}:s=400x{SIM_SIZE[1]}:r={FPS}:d={seconds:.3f}",
+        "-filter_complex", f"[0]drawgrid=w=64:h=0:t=6:c=white,crop=320:180:x=mod(t*{speed}\\,64):y=0[v]",
         "-map", "[v]", "-frames:v", str(round(seconds * FPS)),
         *ENCODE, "-preset", "ultrafast", "-crf", "28", str(path),
     ))
@@ -103,9 +100,11 @@ def best_window(path: Path, length: float) -> dict:
     info = probe(str(path))
     source = float(info["video_duration"] or info["duration"])
     fps = float(info["fps"] or FPS)
-    ydifs, _yavgs, _black, rc = _signalstats_series(path)
+    ydifs, yavgs, black, rc = _signalstats_series(path)
     if rc != 0 or len(ydifs) < 8:
         raise CinematicError(f"could not measure motion in {path.name}")
+    if not yavgs or abs(len(ydifs) - source * fps) > 1 or min(yavgs) <= 16.1 or black:
+        raise CinematicError("black frames or missing frames in source")
     deltas = ydifs[1:]
     frames = len(deltas)
     need = max(1, int(round(length * fps)))
@@ -115,13 +114,16 @@ def best_window(path: Path, length: float) -> dict:
     best: tuple[float, int] | None = None
     for start in range(0, frames - need + 1, step):
         chunk = deltas[start:start + need]
+        if max(chunk) < .10 or "1" * max(3, round(fps * .5)) in "".join("1" if d < .05 else "0" for d in chunk):
+            continue
         mean = sum(chunk) / len(chunk)
         frozen = sum(1 for value in chunk if value < 0.5) / len(chunk)
         edge = 0.15 if start <= 1 or start + need >= frames - 1 else 0.0
         score = mean * (1.0 - frozen) - edge
         if best is None or score > best[0]:
             best = (score, start)
-    assert best is not None
+    if best is None:
+        raise CinematicError("no moving window in take")
     start_sec = best[1] / fps
     end_sec = start_sec + length
     if end_sec > source - 0.04:
@@ -145,16 +147,31 @@ def render_title_card(request: CinematicRequest, size: tuple[int, int], dest: Pa
     title_px = max(32, size[1] // 16)
     title_font = ImageFont.truetype(str(font_path), title_px)
     sub_font = ImageFont.truetype(str(font_path), max(18, title_px // 2))
-    y = int(size[1] * 0.72)
+    portrait = size[0] < size[1]
+    anchor = .5 if portrait else (.17 if size[0] == size[1] else .22)
+    y = int(size[1] * (.06 if portrait and not request.logo else .63))
+    safe_width = size[0] * (.86 if portrait else .27)
+    while title_font.getlength(request.company) > safe_width and title_px > 14:
+        title_px -= 2
+        title_font = ImageFont.truetype(str(font_path), title_px)
+    while sub_font.getlength(request.cta) > safe_width and sub_font.size > 14:
+        sub_font = ImageFont.truetype(str(font_path), sub_font.size - 2)
+    if max(sub_font.getlength(request.cta), title_font.getlength(request.company)) > safe_width:
+        raise CinematicError("end-card text does not fit")
+    cx = int(size[0] * anchor)
+    if request.company or request.cta:
+        box = max(title_font.getlength(request.company), sub_font.getlength(request.cta)) / 2 + 30
+        draw.rounded_rectangle((cx-box, y-18, cx+box, y + title_px + (sub_font.size+32 if request.cta else 24)),
+                               radius=10, fill=(15,10,20,190))
     if request.logo and Path(request.logo).is_file():
         with Image.open(request.logo) as logo:
             mark = logo.convert("RGBA")
             mark.thumbnail((size[0] // 8, size[1] // 8))
-            x = (size[0] - mark.width) // 2
+            x = cx - mark.width // 2
             image.alpha_composite(mark, (x, y - mark.height - 16))
-    _centered(draw, request.company, title_font, size[0], y, (255, 248, 236, 230))
+    _centered(draw, request.company, title_font, 2*cx, y, (255, 248, 236, 230))
     if request.cta:
-        _centered(draw, request.cta, sub_font, size[0], y + title_px + 12, (255, 248, 236, 200))
+        _centered(draw, request.cta, sub_font, 2*cx, y + title_px + 12, (255, 248, 236, 200))
     dest.parent.mkdir(parents=True, exist_ok=True)
     image.save(dest)
 
@@ -201,10 +218,21 @@ def assemble(pieces: list[Path], mix: Path, dest: Path, seconds: float) -> None:
 
 
 def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
-                     score_path: Path | None = None, voice_path: Path | None = None) -> tuple[Path, dict]:
+                     score_path: Path | None = None, voice_path: Path | None = None, *, stems: bool = False, cuts: list[float] | None = None) -> tuple[Path, dict]:
     track = {"path": score_path, "title": "lyria", "license": "generated", "source": "lyria"} if score_path else choose_music(tone)
     sfx = load_sfx_library()
-    inputs: list[str] = ["-f", "lavfi", "-t", f"{seconds:.3f}", "-i", "anoisesrc=color=brown:r=48000:a=0.2"]
+    voice = None
+    if voice_path:
+        voice_length = probe(str(voice_path))["audio_duration"]
+        if not 0 < voice_length < seconds - .2:
+            raise CinematicError("voice cannot fit this cut without truncation")
+        end = seconds - .15
+        start = end - voice_length
+        if start < plan.silence["end"] and voice_length < plan.silence["start"] - .2:
+            end = plan.silence["start"] - .1
+            start = end - voice_length
+        voice = {"start":round(start, 3), "end":round(end, 3)}
+    inputs: list[str] = ["-f", "lavfi", "-t", f"{seconds:.3f}", "-i", "anoisesrc=color=brown:r=48000:a=0.2:seed=1"]
     filters: list[str] = []
     music_expr = _section_expr(plan, {"sparse": "0.18", "build": "ramp", "silence": "0", "drop": "1.05", "resolve": "0.32"})
     amb_expr = _section_expr(plan, {"sparse": "0.22", "build": "0.28", "silence": "0", "drop": "0.18", "resolve": "0.16"})
@@ -212,7 +240,12 @@ def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
         f"[0:a]aformat=channel_layouts=stereo,lowpass=f=380,volume='{amb_expr}':eval=frame,"
         f"atrim=duration={seconds:.3f},asetpts=PTS-STARTPTS[amb]"
     )
-    inputs += ["-stream_loop", "-1", "-i", str(track["path"])]
+    # Align the score's strongest accent with the reveal, then shape the bed under narration.
+    offset = max(0.0, float(track.get("drop_at_sec", 0)) - plan.silence["end"])
+    inputs += ["-stream_loop", "-1", "-ss", f"{offset:.3f}", "-i", str(track["path"])]
+    if voice:
+        a, b = voice["start"], voice["end"]
+        music_expr = f"({music_expr})*(1-0.78*clip(min((t-{a-.15})/0.15,({b+.30}-t)/0.30),0,1))"
     filters.append(
         f"[1:a]aresample=48000,aformat=channel_layouts=stereo,volume='{music_expr}':eval=frame,"
         f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, seconds - 1.2):.3f}:d=1.1,"
@@ -230,23 +263,40 @@ def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
     if len(plan.impact_points) > 1:
         placements.append(_place(sfx["whoosh"], float(plan.impact_points[1]), -14.0, inputs, filters, "foley", next_index, labels))
         next_index += 1
+    for at in cuts or []:
+        placements.append(_place(sfx["whoosh"], at, -14, inputs, filters, "cut", next_index, labels))
+        next_index += 1
     if voice_path is not None:
-        resolve = next(section for section in plan.sections if section.name == "resolve")
+        assert voice is not None
         inputs += ["-i", str(voice_path)]
         filters.append(
-            f"[{next_index}:a]aresample=48000,aformat=channel_layouts=stereo,volume=-4dB,"
-            f"adelay={int(round(resolve.start * 48000))}S:all=1,atrim=duration={seconds:.3f}[voice]"
+            f"[{next_index}:a]aresample=48000,aformat=channel_layouts=stereo,highpass=f=75,acompressor=threshold=0.15:ratio=2:attack=10:release=100,volume=2dB,"
+            f"adelay={int(round(voice['start'] * 48000))}S:all=1,atrim=duration={seconds:.3f}[voice]"
         )
         labels.append("[voice]")
+    stem_outputs: list[str] = []
+    stem_names = []
+    if stems:
+        for label in labels:
+            name = label[1:-1]
+            filters.append(f"{label}asplit=2{label[:-1]}_mix][{name}_split];[{name}_split]apad,atrim=duration={seconds:.3f}[{name}_stem]")
+            stem = root / f"stem-{name}.wav"
+            stem_outputs.extend(["-map",f"[{name}_stem]",*AUDIO,str(stem)])
+            stem_names.append(stem.name)
+        labels = [label[:-1] + "_mix]" for label in labels]
     filters.append(
         f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=first,"
         f"atrim=duration={seconds:.3f},asetpts=PTS-STARTPTS[m]"
     )
     raw = root / "mix-raw.wav"
     master = root / "mix.wav"
-    run(base(*inputs, "-filter_complex", ";".join(filters), "-map", "[m]", *AUDIO, str(raw)))
+    run(base(*inputs, "-filter_complex", ";".join(filters), "-map", "[m]", *AUDIO, str(raw), *stem_outputs))
     _master_loudness(raw, master, seconds)
     return master, {
+        "voice_window": voice, "stems":stem_names,
+        "music_in": offset,
+        "music_envelope": music_expr,
+        "ambience_envelope": amb_expr,
         "music_title": track.get("title"),
         "music_license": track.get("license"),
         "music_source": "lyria" if score_path else track.get("source", "licensed_library"),
@@ -258,7 +308,10 @@ def measure_master(path: Path) -> dict:
     info = probe(str(path))
     stats = loudness(path)
     frozen = measure_frozen_frames(path)
+    if not all(math.isfinite(float(stats[k])) for k in ("input_i", "input_tp", "input_lra")):
+        raise CinematicError("unverified audio measurements")
     return {
+        "channels": info["channels"],
         "duration_sec": round(float(info["video_duration"]), 3),
         "audio_duration_sec": round(float(info["audio_duration"]), 3),
         "width": info["width"],
@@ -285,7 +338,8 @@ def span_measurement(path: Path, start: float, length: float, dest: Path) -> dic
 
 
 def whoosh_cuts(treatment: Treatment) -> list[float]:
-    return [shot.start for shot in treatment.shots if shot.section == "build" and shot.start > 0]
+    return [shot.start for shot in treatment.shots if shot.section == "build"
+            and shot.continuity != "cut" and 0 < shot.start < treatment.sound_plan.silence["start"] - .45][-2:]
 
 
 def add_whooshes(plan: SoundPlan, treatment: Treatment, base_mix: Path, root: Path) -> Path:
@@ -458,9 +512,9 @@ def glass_study(path, seed, shot, total, concept):
             inflate=min(1, phase*2.4)
             neck=max(0, min(1,(phase-.37)*4))
             lip=max(0, min(1,(phase-.62)*5))
-            zoom = (1,1.28,1.6)[focus] if shot.index / total < .8 else 1
-            height=(64+209*min(1,phase*1.6))*zoom
-            bottom=246+120*min(1,phase*1.8)
+            zoom = (1,1.14,1.34)[focus] if shot.index / total < .8 else 1
+            height=(64+182*min(1,phase*1.6))*zoom
+            bottom=246+87*min(1,phase*1.8)
             if phase < .78:
                 bottom+=14*math.sin(t*math.tau)
             else:
@@ -498,3 +552,27 @@ def glass_study(path, seed, shot, total, concept):
         proc.stdin.close()
         if proc.wait():
             raise CinematicError("could not encode glass motion study")
+
+
+def captions(out: Path, line: str, window: dict[str, float]) -> None:
+    """A single line timed to the actual rendered voice, without invented word marks."""
+    import html
+    import textwrap
+
+    def stamp(t: float) -> str:
+        seconds, ms = divmod(round(t*1000), 1000)
+        hours, seconds = divmod(seconds, 3600)
+        minutes, seconds = divmod(seconds, 60)
+        return f"{hours:02}:{minutes:02}:{seconds:02}.{ms:03}"
+
+    timing = f"{stamp(window['start'])} --> {stamp(window['end'])}"
+    text = html.escape(textwrap.fill(" ".join(line.split()), width=40), quote=False)
+    (out/"captions.srt").write_text(f"1\n{timing.replace('.', ',')}\n{text}\n\n")
+    (out/"captions.vtt").write_text(f"WEBVTT\n\n{timing}\n{text}\n\n")
+
+
+def burn_captions(out: Path) -> None:
+    import subprocess
+    subprocess.run(base("-i","master.mp4","-vf","subtitles=captions.srt",*ENCODE,
+                        "-preset","veryfast","-c:a","copy","captioned.mp4"),
+                   cwd=out,check=True,timeout=3600)

@@ -11,6 +11,10 @@ from pathlib import Path
 _MEAN_VOLUME = re.compile(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?)|inf) dB")
 _MAX_VOLUME = re.compile(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?)|inf) dB")
 
+# FFmpeg encoding profile for H.264 with standard color space
+ENCODE = ("-c:v", "libx264", "-threads", "3", "-pix_fmt", "yuv420p",
+          "-color_primaries", "bt709", "-colorspace", "bt709", "-color_trc", "bt709")
+
 
 class IntegrityError(RuntimeError):
     """A media file is missing, the wrong shape, or the wrong length."""
@@ -113,3 +117,49 @@ def volume_levels(path: str, start: float = 0, length: float | None = None) -> t
 
 def filter_path(path: str) -> str:
     return path.replace("\\", "\\\\").replace(":", "\\:").replace("'", r"\'")
+
+
+def _signalstats_series(path: Path) -> tuple[list[float], list[float], bool, int]:
+    """Run ffmpeg signalstats + blackdetect once and return (ydif, yavg, has_black, returncode)."""
+    command = [
+        ffmpeg(), "-hide_banner", "-nostats", "-threads", "2", "-filter_threads", "1",
+        "-i", str(path), "-an", "-vf",
+        "scale=256:-2:flags=area,blackdetect=d=0:pix_th=0.06:pic_th=0.99,"
+        "signalstats,metadata=mode=print:file=-",
+        "-f", "null", "-",
+    ]
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
+    if proc.returncode != 0:
+        return [], [], False, proc.returncode
+    ydifs = [float(v) for v in re.findall(r"lavfi\.signalstats\.YDIF=([0-9.]+)", proc.stdout)]
+    yavgs = [float(v) for v in re.findall(r"lavfi\.signalstats\.YAVG=([0-9.]+)", proc.stdout)]
+    has_black = "black_start:" in proc.stderr
+    return ydifs, yavgs, has_black, 0
+
+
+NEAR_FROZEN_YDIF_THRESHOLD = 0.5
+
+
+def measure_frozen_frames(path: Path, threshold: float = NEAR_FROZEN_YDIF_THRESHOLD) -> dict:
+    """Measure near-frozen frame percentage using frame-to-frame luma change (ffmpeg signalstats YDIF)."""
+    ydifs, _yavgs, _has_black, rc = _signalstats_series(path)
+    if rc != 0 or len(ydifs) < 2:
+        return {"total_frames": len(ydifs), "frozen_frames": len(ydifs), "frozen_frame_pct": 100.0, "mean_ydif": 0.0}
+    # Frame 0 always has YDIF=0 because there is no preceding frame.
+    deltas = ydifs[1:]
+    frozen = sum(1 for d in deltas if d < threshold)
+    pct = round(100.0 * frozen / len(deltas), 2)
+    mean_ydif = round(sum(deltas) / len(deltas), 3)
+    return {"total_frames": len(deltas), "frozen_frames": frozen, "frozen_frame_pct": pct, "mean_ydif": mean_ydif}
+
+
+def temporal_faults(path: Path) -> list[str]:
+    """Decode every frame and audio packet. Flag sustained freezes and blackouts."""
+    proc = subprocess.run(
+        base("-loglevel", "info", "-xerror", "-nostats", "-threads", "2", "-i", str(path),
+             "-vf", "freezedetect=n=-54dB:d=0.50,blackdetect=d=0.04:pix_th=0.06",
+             "-f", "null", "-"),
+        capture_output=True, check=True, text=True, timeout=3600,
+    )
+    return [f"{kind} at {when}s" for kind, when in
+            re.findall(r"(freeze_start|black_start):\s*([0-9.]+)", proc.stderr)]

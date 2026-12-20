@@ -23,7 +23,7 @@ from vidgen.cinematic.schema import (
     validate_request,
 )
 from vidgen.config import settings
-from vidgen.promo.budget import Budget, BudgetExhausted
+from vidgen.cinematic.budget import Budget, BudgetExhausted
 from vidgen.utils.media import probe
 
 
@@ -41,7 +41,8 @@ REQUEST = {
 
 def test_duration_and_claims_are_rejected():
     with pytest.raises(CinematicError, match="duration"):
-        validate_request({**REQUEST, "duration": 15})
+        validate_request({**REQUEST, "duration": 4})
+    assert validate_request({**REQUEST, "duration": 15}).duration == 15
     with pytest.raises(CinematicError, match="invented claim"):
         assert_no_invented_claims("Winner of the best award", STORY)
     with pytest.raises(CinematicError, match="url"):

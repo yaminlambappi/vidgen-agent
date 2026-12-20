@@ -286,6 +286,7 @@ class ProductionBible(BaseModel):
     subjects: list[SubjectIdentity] = Field(default_factory=list, max_length=20)
     brand_restrictions: list[ShortText] = Field(default_factory=list, max_length=10)
     editing_rules: list[ShortText] = Field(default_factory=list, max_length=10)
+    narrative_state: list[str] = Field(default_factory=list)
     audio_direction: ShortText = "Follow the treatment's sound design plan."
     assets: list[AssetRecord] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)
@@ -390,14 +391,14 @@ class TreatmentPlan(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
 
-    target_duration: int = Field(ge=5, le=120)
+    target_duration: int = Field(ge=5)
     brand_context: ShortText
     concept_title: ShortText
     concept_device: ShortText
     sound_design: "SoundDesignPlan"
     visual_identity: VisualIdentity
     subjects: list[SubjectIdentity]
-    shots: list[ShotSpec] = Field(min_length=1, max_length=40)
+    shots: list[ShotSpec] = Field(min_length=1)
     source: Literal["gemini", "offline"] = "offline"
 
     @model_validator(mode="after")
@@ -588,7 +589,7 @@ class EditDecisionList(BaseModel):
     """
     model_config = ConfigDict(extra="forbid")
 
-    decisions: list[EditDecision] = Field(min_length=1, max_length=60)
+    decisions: list[EditDecision] = Field(min_length=1)
     target_duration_sec: float = Field(ge=5)
     aspect_ratio: AspectRatio = "16:9"
     pacing_notes: str = ""

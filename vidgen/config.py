@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from vidgen.model_registry import MODELS, PLANNING, ModelRegistry
 
 load_dotenv(override=False)  # Never override real deployment env vars (e.g. Cloud Run)
 
@@ -18,8 +19,8 @@ class Settings:
     GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     GCS_BUCKET = os.getenv("GCS_BUCKET", "vidgen-ag")
 
-    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", "gemini-4-carbon")
-    VEO_MODEL = os.getenv("VEO_MODEL", "gemini-omni-1.2-flash")
+    GEMINI_MODEL = os.getenv("GEMINI_MODEL") or os.getenv("DIRECTOR_MODEL", ModelRegistry.resolve_model("reasoning"))
+    VEO_MODEL = os.getenv("VEO_MODEL", PLANNING["reference_video"])
     VEO_RESOLUTION = os.getenv("VEO_RESOLUTION", "1080p")
 
     # One seed drives Gemini, Veo, and every procedural sound. Change it for a new take.
@@ -42,7 +43,7 @@ class Settings:
 
     # Veo 3.1 text-to-video accepts only these lengths. A 5 s shot is a 6 s take
     # trimmed from the first frame; a 10 s shot is an 8 s take retimed to 10 s.
-    VEO_VALID_DURATIONS = (4, 6, 8)
+    VEO_VALID_DURATIONS = tuple(MODELS[PLANNING["reference_video"]]["constraints"]["durations"])
     VEO_TIMEOUT_SECONDS = int(os.getenv("VEO_TIMEOUT_SECONDS", "1800"))
 
     FPS = 24
@@ -54,6 +55,7 @@ class Settings:
     MAX_GEMINI_CALLS = int(os.getenv("MAX_GEMINI_CALLS", "12"))
     MAX_VEO_CLIPS = int(os.getenv("MAX_VEO_CLIPS", "8"))
     MAX_IMAGE_CALLS = int(os.getenv("MAX_IMAGE_CALLS", "16"))
+    TENANT_ID = os.getenv("VIDGEN_TENANT_ID", "local")
     OWNER_RUN_ID = os.getenv("VIDGEN_OWNER_RUN_ID", "")
     OWNER_BUDGET_USD = os.getenv("VIDGEN_OWNER_BUDGET_USD", "")
     JOB_BUDGET_USD = os.getenv("JOB_BUDGET_USD", "15")
@@ -69,13 +71,13 @@ class Settings:
     CINEMATIC_MAX_IMAGE_CALLS = int(os.getenv("CINEMATIC_MAX_IMAGE_CALLS", "160"))
     CINEMATIC_MAX_GEMINI_CALLS = int(os.getenv("CINEMATIC_MAX_GEMINI_CALLS", "40"))
     CINEMATIC_IMAGE_GAP_SECONDS = float(os.getenv("CINEMATIC_IMAGE_GAP_SECONDS", "32"))
-    CINEMATIC_LYRIA_USD = os.getenv("CINEMATIC_LYRIA_USD", "0.50")
+    CINEMATIC_LYRIA_USD = os.getenv("CINEMATIC_LYRIA_USD", PLANNING["score"])
     CINEMATIC_UPSCALE_USD = os.getenv("CINEMATIC_UPSCALE_USD", "0.15")
     # Defaults checked against the official lifecycle table in docs/autonomous.md.
-    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-carbon")
+    PROMO_GEMINI_MODEL = os.getenv("GEMINI_MODEL", ModelRegistry.resolve_model("reasoning"))
     PROMO_GEMINI_LOCATION = os.getenv("PROMO_GEMINI_LOCATION", "global")
-    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", "imagen-3.0-generate-002")
-    PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", "gemini-omni-1.2-flash")
+    PROMO_IMAGE_MODEL = os.getenv("PROMO_IMAGE_MODEL", ModelRegistry.resolve_model("image_generation"))
+    PROMO_VEO_MODEL = os.getenv("PROMO_VEO_MODEL") or os.getenv("VEO_MODEL", PLANNING["reference_video"])
     # PROMO_GEMINI_TTS_MODEL is not used for generation; Cloud TTS uses the google-cloud-texttospeech SDK.
     PROMO_GEMINI_TTS_MODEL = os.getenv("PROMO_GEMINI_TTS_MODEL", "")
     PROMO_CHIRP_VOICE = os.getenv("PROMO_CHIRP_VOICE", "")
@@ -93,10 +95,10 @@ class Settings:
     PROMO_VEO_TIMEOUT_SECONDS = int(os.getenv("PROMO_VEO_TIMEOUT_SECONDS", "360"))
     PROMO_QA_THRESHOLD = float(os.getenv("PROMO_QA_THRESHOLD", "3.5"))
     PROMO_ASSETS = Path(__file__).resolve().parents[1] / "assets"
-    PROMO_GEMINI_MAX_USD = os.getenv("PROMO_GEMINI_MAX_USD", "0.15")
-    PROMO_IMAGE_USD = os.getenv("PROMO_IMAGE_USD", "0.15")
-    PROMO_VEO_USD_PER_SECOND = os.getenv("PROMO_VEO_USD_PER_SECOND", "0.20")
-    PROMO_TTS_USD_PER_CHAR = os.getenv("PROMO_TTS_USD_PER_CHAR", "0.00003")
+    PROMO_GEMINI_MAX_USD = os.getenv("PROMO_GEMINI_MAX_USD", PLANNING["reasoning"])
+    PROMO_IMAGE_USD = os.getenv("PROMO_IMAGE_USD", PLANNING["image"])
+    PROMO_VEO_USD_PER_SECOND = os.getenv("PROMO_VEO_USD_PER_SECOND", PLANNING["veo_second"])
+    PROMO_TTS_USD_PER_CHAR = os.getenv("PROMO_TTS_USD_PER_CHAR", PLANNING["tts_char"])
     VIDGEN_API_KEY = os.getenv("VIDGEN_API_KEY", "")
     VIDGEN_RATE_LIMIT = int(os.getenv("VIDGEN_RATE_LIMIT", "4"))
     PROMO_WORKER_JOB = os.getenv("PROMO_WORKER_JOB", "")

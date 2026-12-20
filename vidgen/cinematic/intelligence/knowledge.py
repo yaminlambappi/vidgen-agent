@@ -299,7 +299,7 @@ def detect_category(brief_text: str) -> str:
     Returns one of the CATEGORIES keys.
     """
     text = brief_text.lower()
-    scores: dict[str, int] = {cat: 0 for cat in CATEGORIES}
+    scores: dict[str, int] = {cat: 0 for cat in sorted(CATEGORIES)}
 
     markers: dict[str, list[str]] = {
         "technology": ["software", "saas", "platform", "app", "data", "api", "ai", "cloud", "tech", "digital", "automation", "lab"],
@@ -316,7 +316,7 @@ def detect_category(brief_text: str) -> str:
 
     for cat, words in markers.items():
         for word in words:
-            if word in text:
+            if re.search(r"\b" + re.escape(word) + r"\b", text):
                 scores[cat] += 1
 
     best = max(scores, key=lambda k: scores[k])

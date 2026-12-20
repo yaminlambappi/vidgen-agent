@@ -497,7 +497,7 @@ def _device_from_metaphor(visual_metaphor: str) -> str:
     return "light_atmosphere"
 
 
-def build_intelligent_treatment(state: dict, request, concept) -> "object | None":
+def build_intelligent_treatment(state: dict, request, concept, *, client=None, budget=None) -> "object | None":
     """
     Use TreatmentWriter to generate a treatment, then convert to the existing Treatment schema.
 
@@ -531,9 +531,17 @@ def build_intelligent_treatment(state: dict, request, concept) -> "object | None
 
     writer = TreatmentWriter()
     try:
-        treatment_plan = writer(bible, selected_concept, duration=request.duration)
+        if client is not None:
+            treatment_plan = writer._live(bible,selected_concept,request.duration,client,budget,
+                                          direction=state["direction"],story=request.story)
+            state["treatment_source"] = "gemini"
+            state["screenplay"] = treatment_plan.model_dump()
+        else:
+            treatment_plan = writer(bible, selected_concept, duration=request.duration)
     except Exception as exc:
-        log.warning("TreatmentWriter failed: %s", exc)
+        if client is not None:
+            raise
+        log.warning("TreatmentWriter failed: %s", type(exc).__name__)
         return None
 
     # Convert TreatmentPlan -> Treatment (existing schema)
@@ -605,6 +613,10 @@ def build_intelligent_treatment(state: dict, request, concept) -> "object | None
             f"{shot_spec.camera_movement}. "
             "No text, no logos, no identifiable person."
         )
+        if client is not None:
+            action = " ".join([shot_spec.narrative_purpose,shot_spec.subject_action,shot_spec.emotional_intention,
+                shot_spec.composition,shot_spec.camera_movement,shot_spec.lens_characteristics,shot_spec.lighting_design,
+                shot_spec.start_frame_description,shot_spec.end_frame_description])
         shot_plan = ShotPlan(
             index=shot_spec.index,
             start=shot_spec.start_sec,

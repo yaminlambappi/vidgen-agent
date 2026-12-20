@@ -78,7 +78,7 @@ def concept_board(concepts: list[dict], *, out_hint: str) -> str:
     ordered = sorted(concepts, key=lambda item: item["rank"])
     body = [
         "<p>Pick one concept, then rerun with that number. Example:</p>",
-        f"<p><code>python -m vidgen.cli cinematic --out {html.escape(out_hint)} --concept {int(ordered[0]['index'])} --simulation</code></p>",
+        f"<p><code>python -m vidgen --resume --out {html.escape(out_hint)} --concept {int(ordered[0]['index'])} --simulation</code></p>",
         "<p>The command continues only the concept you pass. The rank order above is not a selection.</p>",
     ]
     body.extend(_concept_article(concept) for concept in ordered)
@@ -92,7 +92,7 @@ def _checked(is_top: bool) -> str:
 def keyframe_board(shots: list[dict], *, out_hint: str) -> str:
     blocks = [
         "<p>Pick one still per shot. The preselected radio is the highest measured rank for that shot.</p>",
-        f"<p><code>python -m vidgen.cli cinematic --out {html.escape(out_hint)} --keyframes 1=1,2=1 --simulation</code></p>",
+        f"<p><code>python -m vidgen --resume --out {html.escape(out_hint)} --keyframes 1=1,2=1 --simulation</code></p>",
         "<p>Replace the pairs with your choices. A pre-checked radio is not approval.</p>",
     ]
     for shot in shots:
@@ -120,7 +120,7 @@ def take_board(shots: list[dict], *, out_hint: str) -> str:
     blocks = [
         "<p>Pick one take per shot. The preselected radio is the highest motion rank. "
         "The film will use the marked window inside the take, not the whole clip.</p>",
-        f"<p><code>python -m vidgen.cli cinematic --out {html.escape(out_hint)} --takes 1=1,2=1 --simulation</code></p>",
+        f"<p><code>python -m vidgen --resume --out {html.escape(out_hint)} --takes 1=1,2=1 --simulation</code></p>",
     ]
     for shot in shots:
         cards = []

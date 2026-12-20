@@ -23,7 +23,7 @@ def client(location: str):
 def gemini_json(gemini, budget, prompt: str, operation: str) -> dict:
     from google.genai import types
 
-    from vidgen.scifi.scifi_planner import extract_json
+    from json import loads as extract_json
 
     response = call_with_retry(
         lambda: gemini.models.generate_content(
@@ -38,6 +38,9 @@ def gemini_json(gemini, budget, prompt: str, operation: str) -> dict:
         "gemini", settings.PROMO_GEMINI_MODEL, operation, max_attempts=2,
         before_attempt=lambda: budget.reserve("gemini", operation),
     )
+    budget.checkpoint(operation,status="completed",model=settings.PROMO_GEMINI_MODEL,
+                      prompt_version="concepts-v1.txt",
+                      tokens=getattr(getattr(response,"usage_metadata",None),"total_token_count",None))
     return extract_json(response.text or "")
 
 

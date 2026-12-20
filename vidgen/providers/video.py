@@ -9,7 +9,7 @@ from typing import Iterable, Optional
 from google import genai
 from google.genai import types
 from vidgen.providers.base import VideoGenerator, GenerationJob
-from vidgen.config import settings
+from vidgen.config import settings, MODELS
 from vidgen.utils.retry import AttemptBlocked, RateLimitExhausted, call_with_retry
 
 
@@ -17,7 +17,7 @@ class MockVideoGenerator(VideoGenerator):
     def generate_shot(self, prompt, output_uri, duration=8, project_id="", shot_id="",
                       reference_assets=None, aspect_ratio="16:9", generate_audio=False, **_):
         import time as t; t.sleep(0.1)
-        return GenerationJob(project_id=project_id, shot_id=shot_id, status="completed",
+        return GenerationJob(job_id=uuid.uuid4().hex, prompt=prompt, duration=duration, project_id=project_id, shot_id=shot_id, status="completed",
                              artifact_uri=f"{output_uri.rstrip('/')}/mock_{uuid.uuid4().hex[:8]}.mp4")
 
 
@@ -128,15 +128,13 @@ class VeoVideoGenerator(VideoGenerator):
             raise ValueError("reference assets cannot be combined with frame inputs or extension")
         if (last_frame and not first_frame) or (extend_video and first_frame):
             raise ValueError("invalid frame and extension combination")
-        is_omni = "omni" in self.model.lower()
-        if is_omni:
-            # Gemini Omni supports flexible durations from 3 to 15 seconds
-            dur = max(3, min(int(duration), 15))
-        elif ref_list:
-            dur = 8
-        else:
-            valid = set(settings.VEO_VALID_DURATIONS) or {4, 6, 8}
-            dur = duration if duration in valid else min(valid, key=lambda d: abs(d - duration))
+        constraints = MODELS.get(self.model, {}).get("constraints", {})
+        valid = constraints.get("durations", [])
+        if not valid or aspect_ratio not in constraints["aspect_ratios"] or (resolution and resolution not in constraints["resolutions"]):
+            raise ValueError("video model constraints unknown or unsupported")
+        if fps and fps != constraints["fps"]:
+            raise ValueError("unsupported video frame rate")
+        dur = constraints["reference_seconds"] if ref_list else min(valid, key=lambda d: abs(d - duration))
         extending = bool(extend_video)
         config = self._build_config(
             dur, output_uri, ref_list,
@@ -185,7 +183,7 @@ class VeoVideoGenerator(VideoGenerator):
         try:
             prior = ledger.operation(name) if ledger else None
             if prior and prior.get("artifact_uri"):
-                return GenerationJob(project_id=project_id, shot_id=shot_id, status="completed",
+                return GenerationJob(job_id=identity, prompt=prompt, duration=dur, project_id=project_id, shot_id=shot_id, status="completed",
                                      artifact_uri=prior["artifact_uri"])
             if prior and prior.get("operation_id"):
                 op = types.GenerateVideosOperation(name=prior["operation_id"])
@@ -222,25 +220,28 @@ class VeoVideoGenerator(VideoGenerator):
                 raise RuntimeError("no video URI returned")
             if ledger:
                 ledger.checkpoint(name, status="completed", artifact_uri=uri)
-            return GenerationJob(project_id=project_id, shot_id=shot_id,
+            return GenerationJob(job_id=identity, prompt=prompt, duration=dur, project_id=project_id, shot_id=shot_id,
                                  status="completed", artifact_uri=uri)
 
         except AttemptBlocked:
             raise
         except RateLimitExhausted as exc:
             return GenerationJob(
+                job_id=identity, prompt=prompt, duration=dur,
                 project_id=project_id, shot_id=shot_id,
                 status="rate_limit_exhausted",
                 error=str(exc),
             )
         except RuntimeError as exc:
             return GenerationJob(
+                job_id=identity, prompt=prompt, duration=dur,
                 project_id=project_id, shot_id=shot_id,
                 status="failed",
                 error=str(exc),
             )
         except Exception as exc:
             return GenerationJob(
+                job_id=identity, prompt=prompt, duration=dur,
                 project_id=project_id, shot_id=shot_id,
                 status="failed",
                 error=str(exc),

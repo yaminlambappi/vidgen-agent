@@ -5,6 +5,8 @@ from pydantic import BaseModel
 
 class GenerationJob(BaseModel):
     """Video generation job."""
+    project_id: str = ""
+    shot_id: str = ""
     job_id: str
     prompt: str
     duration: int

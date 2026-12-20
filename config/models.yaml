@@ -1,0 +1,207 @@
+planning:
+  reference_video: veo-3.1-generate-001
+  seconds: 8
+  veo_second: '0.20'
+  image: '0.15'
+  reasoning: '0.15'
+  tts_char: '0.00003'
+  score: '0.50'
+models:
+- model_id: gemini-4-carbon
+  tier: 1
+  supports_thinking: true
+  default_thinking_level: high
+  max_output_tokens: 8192
+  context_window: 1000000
+  tasks:
+  - reasoning
+  - creative_direction
+  - evaluation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: gemini-3.1-pro
+  tier: 2
+  supports_thinking: true
+  default_thinking_level: medium
+  max_output_tokens: 8192
+  context_window: 1000000
+  tasks:
+  - reasoning
+  - creative_direction
+  - evaluation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: gemini-2.5-pro
+  tier: 3
+  supports_thinking: true
+  default_thinking_level: medium
+  max_output_tokens: 8192
+  context_window: 1000000
+  tasks:
+  - reasoning
+  - creative_direction
+  - evaluation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: imagen-3.0-generate-002
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 4096
+  context_window: 128000
+  tasks:
+  - image_generation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: gemini-3.1-pro-image
+  tier: 2
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 4096
+  context_window: 128000
+  tasks:
+  - image_generation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: gemini-omni-1.2-flash
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks:
+  - video_generation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: veo-3.1-generate-001
+  tier: 2
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks:
+  - video_generation
+  provider: google
+  status: experimental
+  source: https://cloud.google.com/vertex-ai/generative-ai/docs/models/veo/3-1-generate
+  verified: 2026-12-20 documentation only
+  license: Google Cloud service terms
+  constraints:
+    durations:
+    - 4
+    - 6
+    - 8
+    reference_seconds: 8
+    fps: 24
+    aspect_ratios:
+    - '16:9'
+    - '9:16'
+    resolutions:
+    - 720p
+    - 1080p
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: veo-3.0-generate-001
+  tier: 3
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks:
+  - video_generation
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: lyria-002
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks:
+  - audio_music
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy
+- model_id: Chirp3-HD
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks:
+  - speech
+  provider: google
+  status: experimental
+  source: legacy configuration, unverified
+  verified: null
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: null
+  latency: null
+  quality: unverified
+  safety: provider filters and production policy

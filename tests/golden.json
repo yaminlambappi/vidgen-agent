@@ -1,0 +1,9 @@
+[
+  {"story":"Product spot. A clay cup fills with tea. Reveal its hand-cut rim in window light.","duration":15,"tone":"warm","company":"Fixture Studio"},
+  {"story":"Short film. A courier finds an unsent letter. At dusk the letter slips under a door.","duration":60,"tone":"restrained"},
+  {"story":"Documentary reconstruction. A loom weaves a pattern. Explain the process without presenting synthetic images as archival evidence.","duration":180,"tone":"observational","voiceover":true},
+  {"story":"Music video. An empty stairwell responds to a repeating rhythm of footsteps and fading lights.","duration":45,"tone":"energetic"},
+  {"story":"Dialogue between two fictional adult siblings. One asks who kept the key. The other answers that nobody did.","duration":30,"tone":"tense"},
+  {"story":"Animation. A paper boat unfolds into a map and folds itself back before reaching shore.","duration":20,"tone":"playful"},
+  {"story":"Feature narrative. A fictional adult cartographer follows a red thread through a flooded city. The same cartographer returns with a map of the missing streets.","duration":600,"tone":"reflective"}
+]

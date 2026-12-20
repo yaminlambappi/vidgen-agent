@@ -1,11 +1,4 @@
-"""Centralized model capability registry and maximum-intelligence resolution.
-
-Implements the Mandatory Maximum-Intelligence Model Policy:
-- Always selects the strongest available Google AI model for each production stage.
-- Strictly prohibits silent downgrades to Flash, Lite, or older-generation models.
-- Provides continuous model discovery via Vertex AI with capability ranking.
-- Configures maximum reasoning and output capacity.
-"""
+"""Registry metadata is planning input. Listing a model never authorizes a call."""
 from __future__ import annotations
 
 import logging
@@ -38,183 +31,62 @@ class ModelCapability:
     context_window: int = 1_000_000
 
 
-# Tier 1 models represent maximum intelligence; lower tiers are strictly fallback alternatives
-# when higher tiers are unavailable, and Flash/Lite models are never default candidates.
-MODEL_TIERS: dict[TaskType, list[ModelCapability]] = {
-    "reasoning": [
-        ModelCapability(
-            model_id="gemini-4-carbon",
-            task_type="reasoning",
-            tier=1,
-            description="DeepMind flagship deep-reasoning frontier model with extended thinking tokens",
-            supports_thinking=True,
-            default_thinking_level="high",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-3.1-pro",
-            task_type="reasoning",
-            tier=2,
-            description="Frontier Pro-tier multimodal reasoning model",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-2.5-pro",
-            task_type="reasoning",
-            tier=3,
-            description="Established production Pro-tier reasoning model for Vertex AI",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-    ],
-    "creative_direction": [
-        ModelCapability(
-            model_id="gemini-4-carbon",
-            task_type="creative_direction",
-            tier=1,
-            description="DeepMind flagship deep-reasoning model for complex concept development",
-            supports_thinking=True,
-            default_thinking_level="high",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-3.1-pro",
-            task_type="creative_direction",
-            tier=2,
-            description="Frontier Pro multimodal model for creative concept synthesis",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-2.5-pro",
-            task_type="creative_direction",
-            tier=3,
-            description="Established Pro reasoning model for creative development",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-    ],
-    "evaluation": [
-        ModelCapability(
-            model_id="gemini-4-carbon",
-            task_type="evaluation",
-            tier=1,
-            description="DeepMind flagship model for rigorous critical evaluation",
-            supports_thinking=True,
-            default_thinking_level="high",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-3.1-pro",
-            task_type="evaluation",
-            tier=2,
-            description="Frontier Pro model for multimodal video, frame and rhythm critique",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-        ModelCapability(
-            model_id="gemini-2.5-pro",
-            task_type="evaluation",
-            tier=3,
-            description="Established Pro model for automated quality inspection",
-            supports_thinking=True,
-            default_thinking_level="medium",
-            max_output_tokens=8192,
-            context_window=1_000_000,
-        ),
-    ],
-    "image_generation": [
-        ModelCapability(
-            model_id="imagen-3.0-generate-002",
-            task_type="image_generation",
-            tier=1,
-            description="Google Imagen 3 flagship photorealistic diffusion image generation model",
-            supports_thinking=False,
-            max_output_tokens=4096,
-            context_window=128_000,
-        ),
-        ModelCapability(
-            model_id="gemini-3.1-pro-image",
-            task_type="image_generation",
-            tier=2,
-            description="Frontier Pro multimodal image generation model with multi-reference conditioning",
-            supports_thinking=False,
-            max_output_tokens=4096,
-            context_window=128_000,
-        ),
-    ],
-    "video_generation": [
-        ModelCapability(
-            model_id="gemini-omni-1.2-flash",
-            task_type="video_generation",
-            tier=1,
-            description="Google Gemini Omni 1.2 Flash video generation, conversational editing and synchronized audio",
-            supports_thinking=False,
-            max_output_tokens=0,
-            context_window=0,
-        ),
-        ModelCapability(
-            model_id="veo-3.1-generate-001",
-            task_type="video_generation",
-            tier=2,
-            description="Google Veo 3.1 cinematic temporal video generation model",
-            supports_thinking=False,
-            max_output_tokens=0,
-            context_window=0,
-        ),
-        ModelCapability(
-            model_id="veo-3.0-generate-001",
-            task_type="video_generation",
-            tier=3,
-            description="Google Veo 3.0 video generation model",
-            supports_thinking=False,
-            max_output_tokens=0,
-            context_window=0,
-        ),
-    ],
-    "audio_music": [
-        ModelCapability(
-            model_id="lyria-002",
-            task_type="audio_music",
-            tier=1,
-            description="Google DeepMind Lyria frontier music generation model",
-            supports_thinking=False,
-            max_output_tokens=0,
-            context_window=0,
-        ),
-    ],
-    "speech": [
-        ModelCapability(
-            model_id="Chirp3-HD",
-            task_type="speech",
-            tier=1,
-            description="Google Cloud TTS Chirp3-HD natural voice synthesis",
-            supports_thinking=False,
-            max_output_tokens=0,
-            context_window=0,
-        ),
-    ],
-}
+from pathlib import Path
+import yaml
+
+CONFIG = yaml.safe_load((Path(__file__).parents[1] / "config/models.yaml").read_text())
+PLANNING = CONFIG["planning"]
+MODELS = {row["model_id"]: row for row in CONFIG["models"]}
+MODEL_TIERS: dict[TaskType, list[ModelCapability]] = {}
+for row in MODELS.values():
+    for task in row["tasks"]:
+        MODEL_TIERS.setdefault(task, []).append(ModelCapability(
+            task_type=task, description=row["quality"], **{k:row[k] for k in (
+                "model_id", "tier", "supports_thinking", "default_thinking_level", "max_output_tokens", "context_window")}
+        ))
+
+
+def live_checks(voiceover: bool = False) -> list[str]:
+    """Non-spending preflight. A configured price or SDK field alone is insufficient."""
+    from vidgen.config import settings
+    from google.genai import types
+    from decimal import Decimal
+    from datetime import datetime, timezone
+    issues = []
+    if not settings.GCS_BUCKET or not settings.GOOGLE_CLOUD_PROJECT:
+        issues.append("missing project or bucket")
+    if not {"seed","last_frame","duration_seconds","fps"} <= types.GenerateVideosConfig.model_fields.keys():
+        issues.append("video SDK contract")
+    if "fps" not in types.VideoMetadata.model_fields:
+        issues.append("review SDK contract")
+    required = {"reasoning":settings.PROMO_GEMINI_MODEL, "evaluation":settings.PROMO_GEMINI_MODEL,
+                "image_generation":settings.CINEMATIC_IMAGE_MODEL or settings.PROMO_IMAGE_MODEL,
+                "video_generation":settings.PROMO_VEO_MODEL}
+    if voiceover:
+        required["speech"] = settings.TTS_VOICE
+    for task, model in required.items():
+        row = MODELS.get(model, {})
+        if task not in row.get("tasks", []) or row.get("provider") != "google":
+            issues.append(f"{task} adapter or license unknown")
+            continue
+        rate = Decimal(str(row.get("price_usd") or 0))
+        if row["status"] != "active" or not rate.is_finite() or rate <= 0:
+            issues.append(f"{task} access or pricing unverified")
+        region = settings.GOOGLE_CLOUD_LOCATION if task == "video_generation" else settings.PROMO_GEMINI_LOCATION
+        evidence = row.get("probe", {})
+        if (evidence.get("project") != settings.GOOGLE_CLOUD_PROJECT or evidence.get("region") != region
+                or not evidence.get("successful") or not evidence.get("expires")
+                or datetime.fromisoformat(str(evidence["expires"])) <= datetime.now(timezone.utc)):
+            issues.append(f"{task} lacks current project evidence")
+    if not CONFIG.get("infrastructure_max_usd"):
+        issues.append("storage and delivery exposure unknown")
+    return issues
 
 
 class ModelRegistry:
     """Centralized model discovery and maximum-intelligence capability registry."""
 
-    _cached_discovered_models: set[str] | None = None
+
 
     @classmethod
     def get_ranked_candidates(cls, task_type: TaskType) -> list[ModelCapability]:
@@ -262,7 +134,9 @@ class ModelRegistry:
                     [c.model_id for c in candidates]
                 )
 
-        # Default to the frontier / highest capability candidate
+            raise ValueError("no matching model in discovery results")
+
+        # Offline planning default only
         best_candidate = candidates[0]
         logger.info(
             "Defaulting to maximum intelligence model for %s: %s (Tier %d)",
@@ -273,8 +147,6 @@ class ModelRegistry:
     @classmethod
     def discover_project_models(cls, client: Any) -> set[str]:
         """Query Vertex AI API for models currently available in the active project."""
-        if cls._cached_discovered_models is not None:
-            return cls._cached_discovered_models
 
         discovered: set[str] = set()
         try:
@@ -284,7 +156,7 @@ class ModelRegistry:
                     model_id = raw_name.split("/")[-1]
                     if model_id:
                         discovered.add(model_id)
-            cls._cached_discovered_models = discovered
+
             logger.info("Discovered %d models in Vertex AI project", len(discovered))
         except Exception as e:
             logger.debug("Live model discovery skipped or failed: %s", e)

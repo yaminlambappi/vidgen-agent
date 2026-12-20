@@ -519,39 +519,46 @@ class TreatmentWriter:
         return self._offline(bible, concept, duration)
 
     def _live(self, bible: ProductionBible, concept: CinematicConcept,
-              duration: int, client, budget) -> TreatmentPlan:
-        prompt = (
-            f"Write a full cinematic treatment for a {duration}-second commercial.\n\n"
-            "Return JSON with keys: sound_design (bpm, sections list with name/start_sec/end_sec/energy/description, "
-            "impact_points_sec list, voice_line, voice_locale, layers list), "
-            "visual_identity (color_script, lighting_rules, lens_language, camera_language, "
-            "grade_direction, texture_and_surface, negative_space), "
-            "subjects (list with id/type/identity_text), "
-            "shots (list with shot_id, index, start_sec, duration_sec, narrative_purpose, "
-            "emotional_intention, beat, subject, subject_action, environment, composition, "
-            "shot_size, camera_angle, lens_characteristics, camera_movement, lighting_design, "
-            "color_palette, atmospheric_effects, start_frame_description, end_frame_description, "
-            "continuity_dependencies, transition_intention, audio_intention, negative_constraints).\n\n"
-            "Rules:\n"
-            "- Write sound_design before shots.\n"
-            "- Every shot must have a UNIQUE narrative_purpose.\n"
-            "- Shot durations must sum exactly to " + str(duration) + " seconds.\n"
-            "- Do not start any shot's narrative_purpose with the concept's opening hook.\n"
-            "- Do not invent facts. Use only the brief.\n\n"
-            f"Production bible: {bible.model_dump_json(exclude={'assets'}, indent=2)}\n"
-            f"Concept: {concept.model_dump_json()}\n"
-        )
-        try:
-            data = _gemini_json(client, budget, prompt, "intelligence/treatment", temperature=0.6)
-            data["target_duration"] = duration
-            data["brand_context"] = bible.brand_profile.company_name
-            data["concept_title"] = concept.campaign_title
-            data["concept_device"] = concept.visual_metaphor
-            data["source"] = "gemini"
-            return TreatmentPlan.model_validate(data)
-        except Exception as exc:
-            log.warning("TreatmentWriter live call failed: %s — using offline fallback", exc)
-            return self._offline(bible, concept, duration)
+              duration: int, client, budget, *, direction: dict | None = None, story: str = "") -> TreatmentPlan:
+        from ..schema import allocate_shots, sound_plan_for, CinematicError
+        from ..journal import fingerprint
+        from google.genai import types
+
+        design = direction or {}
+        sound = sound_plan_for(duration,bible.brand_profile.personality.tone_of_voice)
+        slots = allocate_shots(duration,sound.bpm,design.get("pace",3.2))
+        version = Path(__file__).parents[1] / "prompts/treatment-v1.txt"
+        prompt = version.read_text() + json.dumps({
+            "story":story,"direction":design,"bible":bible.model_dump(exclude={"assets"}),
+            "concept":concept.model_dump(),"sound_sections":[s.model_dump() for s in sound.sections],
+            "slots":slots,"duration":duration,"schema":TreatmentPlan.model_json_schema(),
+        })
+        for attempt in range(2):
+            operation = f"treatment/{fingerprint(prompt)}/{attempt}"
+            budget.reserve("gemini",operation)
+            response = client.models.generate_content(model=settings.PROMO_GEMINI_MODEL,
+                contents=prompt,config=types.GenerateContentConfig(response_mime_type="application/json",temperature=.5))
+            budget.checkpoint(operation,status="completed",model=settings.PROMO_GEMINI_MODEL,
+                prompt_version=version.name,tokens=getattr(getattr(response,"usage_metadata",None),"total_token_count",None))
+            try:
+                plan = TreatmentPlan.model_validate_json(response.text or "")
+                if (plan.target_duration != duration or len(slots)!=len(plan.shots)
+                        or any(s.index!=i or abs(s.start_sec-slot["start"])>.001 or
+                               abs(s.duration_sec-slot["duration"])>.001
+                               for i,(s,slot) in enumerate(zip(plan.shots,slots),1))):
+                    raise ValueError("shot count or timing differs from approved slots")
+                if [(s.name,s.start_sec,s.end_sec) for s in plan.sound_design.sections] != [
+                    (s.name,s.start,s.end) for s in sound.sections]:
+                    raise ValueError("sound sections differ from the score map")
+                if (plan.sound_design.silence_start_sec != sound.silence["start"] or
+                    plan.sound_design.silence_end_sec != sound.silence["end"]):
+                    raise ValueError("silence interval differs from the score map")
+                return plan.model_copy(update={"source":"gemini"})
+            except ValueError as exc:
+                if attempt:
+                    raise CinematicError("treatment schema or timing unresolved") from exc
+                prompt += "\nCorrect the response schema and match the supplied timing exactly."
+        raise CinematicError("treatment unavailable")
 
     def _offline(self, bible: ProductionBible, concept: CinematicConcept, duration: int) -> TreatmentPlan:
         """Brief-aware offline treatment with unique shot purposes."""
@@ -784,8 +791,9 @@ class ImageCritic:
             text = call_with_retry(
                 _call, "gemini", settings.PROMO_GEMINI_MODEL,
                 f"intelligence/image_critic/{shot.shot_id}", max_attempts=2,
-                before_attempt=lambda: budget.reserve("gemini", f"image_critic/{shot.shot_id}"),
+                before_attempt=lambda: budget.reserve("gemini", f"image_critic/{asset_id}"),
             )
+            budget.checkpoint(f"image_critic/{asset_id}",status="completed",model=settings.PROMO_GEMINI_MODEL)
             data = _extract_json(text)
             criteria = []
             for c in data.get("criteria", []):
@@ -798,8 +806,8 @@ class ImageCritic:
                     evidence=str(c.get("evidence", ""))[:300],
                     critical_defect=bool(c.get("critical_defect", False)),
                 ))
-            if not criteria:
-                raise ValueError("No criteria returned")
+            if {c.criterion for c in criteria} != set(self.WEIGHTS):
+                raise ValueError("Incomplete image criteria")
             overall = EvaluationResult.compute_score(criteria)
             critical = [str(d) for d in data.get("critical_defects", [])]
             critical += [c.criterion for c in criteria if c.critical_defect]

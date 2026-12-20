@@ -7,28 +7,23 @@ import pytest
 from pydantic import ValidationError
 
 from vidgen.config import settings
-from vidgen.promo import pipeline
-from vidgen.promo.brief import Brief, prepare_assets
-from vidgen.promo.budget import Budget, BudgetExhausted
-from vidgen.promo.storyboard import offline_plan, Storyboard
+from vidgen.cinematic import pipeline
+from vidgen.cinematic.schema import validate_request, CinematicRequest
+from vidgen.cinematic.intelligence.models import AssetRecord
+from vidgen.cinematic.budget import Budget, BudgetExhausted
 from vidgen.utils.gemini_schema import parse_gemini_response
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
-
-def fixture(name="coffee_shop"):
-    return Brief.model_validate_json((EXAMPLES / f"{name}.json").read_text())
-
-
+def fixture():
+    return validate_request(dict(story="A glassworker shapes one vessel at dawn.", duration=30, tone="warm"))
 
 
 def test_no_asset_guess_or_truncated_json():
-    data = offline_plan(fixture()).model_dump()
-    data["shots"][0]["asset_index"] = 0
+    data = dict(asset_type="take", path="take.mp4", asset_id="")
     with pytest.raises(ValidationError):
-        parse_gemini_response(json.dumps(data), Storyboard)
+        parse_gemini_response(json.dumps(data), AssetRecord)
     with pytest.raises(json.JSONDecodeError):
-        parse_gemini_response('{"shots":[{', Storyboard)
+        parse_gemini_response('{"shots":[{', AssetRecord)
 
 
 def test_story_only():
@@ -38,13 +33,12 @@ def test_story_only():
 
 
 def test_api_options_survive_storage():
-    data = fixture().model_dump()
-    brief = Brief.model_validate(dict(data, autonomous=True, simulation=True, stop_for_approval=True))
-    assert Brief.model_validate_json(brief.model_dump_json()).autonomous
+    brief = fixture().model_copy(update={"voiceover": True, "budget_usd": 0.0})
+    assert CinematicRequest.model_validate_json(brief.model_dump_json()) == brief
 
 
 def test_short_music_has_distinct_profile():
-    from vidgen.promo.qa import audio_faults
+    from vidgen.utils.audio import audio_faults
     assert not audio_faults(-14.43, -1.68, 5.5, 15, False)
     assert audio_faults(-14, 0, 5.5, 15, False)
     assert audio_faults(float("-inf"), float("-inf"), 0, 15, False)
@@ -70,7 +64,7 @@ def test_explicit_simulation_rejects_remote_input_before_client(tmp_path, monkey
     monkeypatch.setattr(settings, "FILM_MODE", "production")
     monkeypatch.setattr(settings, "ALLOW_REAL_GENERATION", True)
     cloud = Mock(side_effect=AssertionError)
-    monkeypatch.setattr(pipeline, "CloudStorageProvider", cloud)
+    monkeypatch.setattr("vidgen.providers.storage.CloudStorageProvider", cloud)
     with pytest.raises(ValueError, match="local"):
         pipeline.generate(fixture().model_copy(update={"logo": "gs://demo/logo.png"}), out=tmp_path, simulation=True)
     cloud.assert_not_called()
