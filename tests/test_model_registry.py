@@ -22,10 +22,10 @@ def test_registry_resolves_default_maximum_intelligence():
     assert resolved == "gemini-4-carbon"
 
     img_resolved = ModelRegistry.resolve_model("image_generation")
-    assert img_resolved == "imagen-3.0-generate-002"
+    assert img_resolved == "gemini-3-pro-image"
 
     video_resolved = ModelRegistry.resolve_model("video_generation")
-    assert video_resolved == "gemini-omni-1.2-flash"
+    assert video_resolved == "veo-3.1-generate-001"
 
 
 def test_registry_generation_config_thinking():

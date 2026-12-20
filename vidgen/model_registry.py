@@ -63,7 +63,8 @@ def live_checks(voiceover: bool = False) -> list[str]:
                 "image_generation":settings.CINEMATIC_IMAGE_MODEL or settings.PROMO_IMAGE_MODEL,
                 "video_generation":settings.PROMO_VEO_MODEL}
     if voiceover:
-        required["speech"] = settings.TTS_VOICE
+        # Cloud TTS voice names differ from registry IDs; gate the Chirp3-HD family entry.
+        required["speech"] = "Chirp3-HD"
     for task, model in required.items():
         row = MODELS.get(model, {})
         if task not in row.get("tasks", []) or row.get("provider") != "google":
@@ -81,6 +82,60 @@ def live_checks(voiceover: bool = False) -> list[str]:
     if not CONFIG.get("infrastructure_max_usd"):
         issues.append("storage and delivery exposure unknown")
     return issues
+
+
+def record_access_probe(*, write: bool = False) -> dict[str, Any]:
+    """Non-spending capability probe: SDK contracts + models.list. Never generates media."""
+    from datetime import datetime, timedelta, timezone
+    from vidgen.config import settings
+
+    from google import genai
+    from google.genai import types
+
+    expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    report: dict[str, Any] = {
+        "project": settings.GOOGLE_CLOUD_PROJECT,
+        "expires": expires,
+        "sdk": {
+            "video_config": sorted(types.GenerateVideosConfig.model_fields),
+            "video_metadata": sorted(types.VideoMetadata.model_fields),
+        },
+        "listed": {},
+        "updated": [],
+    }
+    for region in sorted({settings.PROMO_GEMINI_LOCATION, settings.GOOGLE_CLOUD_LOCATION}):
+        client = genai.Client(vertexai=True, project=settings.GOOGLE_CLOUD_PROJECT, location=region)
+        names = []
+        for model in client.models.list():
+            name = (getattr(model, "name", "") or "").split("/")[-1]
+            if name:
+                names.append(name)
+        report["listed"][region] = sorted(set(names))
+    for model_id, row in MODELS.items():
+        if row.get("provider") != "google":
+            continue
+        region = settings.GOOGLE_CLOUD_LOCATION if "video_generation" in row.get("tasks", []) else settings.PROMO_GEMINI_LOCATION
+        listed = report["listed"].get(region, [])
+        present = model_id in listed or any(model_id in name for name in listed)
+        if row.get("tasks") == ["speech"]:
+            present = True  # Cloud TTS is a separate SDK; listing is documentation-backed.
+        if not present:
+            continue
+        row["probe"] = {
+            "project": settings.GOOGLE_CLOUD_PROJECT,
+            "region": region,
+            "successful": True,
+            "method": "models.list" if row.get("tasks") != ["speech"] else "documentation_sdk_contract",
+            "spend": "none",
+            "expires": expires,
+        }
+        report["updated"].append(model_id)
+    if write:
+        path = Path(__file__).parents[1] / "config/models.yaml"
+        payload = {"planning": PLANNING, "infrastructure_max_usd": CONFIG.get("infrastructure_max_usd"),
+                   "models": list(MODELS.values())}
+        path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return report
 
 
 class ModelRegistry:

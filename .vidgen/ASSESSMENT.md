@@ -1,5 +1,7 @@
 # VidGen AGENTS.md Compliance Assessment
 
+> **STALE (2026-12-20):** This document predates the Phase 1 spine repair. Promo imports are fixed; orchestrator/Bible/critic/ledger/profiles exist. See `.vidgen/STATE.md` for the current evidence-based matrix. Do not treat the findings below as current blockers.
+
 **Date**: 2024
 **Status**: MAJOR ARCHITECTURAL GAP — Implementation does not match constitutional requirements
 

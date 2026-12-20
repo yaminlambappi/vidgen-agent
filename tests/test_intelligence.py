@@ -570,9 +570,9 @@ def test_config_model_identifiers_are_valid():
     """Confirm the fixed model identifiers are valid Vertex AI names."""
     from vidgen.config import settings
     # The previous defaults have retired. See the lifecycle sources in docs/autonomous.md.
-    assert settings.PROMO_GEMINI_MODEL in {"gemini-4-carbon", "gemini-3.1-pro", "gemini-2.5-pro"}
-    assert settings.PROMO_IMAGE_MODEL in {"gemini-3.1-pro-image", "imagen-3.0-generate-002"}
+    assert settings.PROMO_GEMINI_MODEL in {"gemini-4-carbon", "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-2.5-pro"}
+    assert settings.PROMO_IMAGE_MODEL in {"gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.1-pro-image", "imagen-3.0-generate-002"}
     # Must use a valid Veo model
-    assert settings.PROMO_VEO_MODEL in {"gemini-omni-1.2-flash", "veo-3.1-generate-001"}
+    assert settings.PROMO_VEO_MODEL in {"veo-3.1-generate-001", "veo-3.1-fast-generate-001", "gemini-omni-1.2-flash"}
     # Location should be a valid Vertex region
     assert settings.PROMO_GEMINI_LOCATION == "global"

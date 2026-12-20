@@ -41,14 +41,31 @@ def test_cli_plan_resume_and_cancel(tmp_path, monkeypatch):
             pytest.fail("cancelled production ran")
 
 
-def test_live_fails_before_clients(tmp_path,monkeypatch):
-    for name,val in dict(FILM_MODE="production",ALLOW_REAL_GENERATION=True,
-                         OWNER_RUN_ID="test",OWNER_BUDGET_USD="300").items():
-        monkeypatch.setattr(settings,name,val)
-    monkeypatch.setattr("google.genai.Client",MagicMock(side_effect=AssertionError))
-    assert live_checks()
-    with pytest.raises(CinematicError,match="preflight"):
-        pipeline.generate(BRIEF,tmp_path,live=True)
+def test_live_fails_before_clients(tmp_path, monkeypatch):
+    for name, val in dict(FILM_MODE="production", ALLOW_REAL_GENERATION=True,
+                          OWNER_RUN_ID=f"offline-{tmp_path.name}", OWNER_BUDGET_USD="300").items():
+        monkeypatch.setattr(settings, name, val)
+    monkeypatch.setattr("google.genai.Client", MagicMock(side_effect=AssertionError("no network")))
+    store = MagicMock()
+    store.read_state.return_value = None
+    monkeypatch.setattr("vidgen.providers.storage.CloudStorageProvider", MagicMock(return_value=store))
+    # Registry evidence makes preflight clean; generation must still fail before paid work.
+    assert live_checks() == []
+    with pytest.raises(AssertionError, match="no network"):
+        pipeline.generate(BRIEF, tmp_path, live=True)
+    assert Journal(tmp_path).inspect()["status"] == "FAILED"
+
+
+def test_live_preflight_blocks_without_probe_evidence(tmp_path, monkeypatch):
+    for name, val in dict(FILM_MODE="production", ALLOW_REAL_GENERATION=True,
+                          OWNER_RUN_ID=f"offline-{tmp_path.name}", OWNER_BUDGET_USD="300").items():
+        monkeypatch.setattr(settings, name, val)
+    monkeypatch.setattr("google.genai.Client", MagicMock(side_effect=AssertionError("no network")))
+    import vidgen.model_registry as registry
+    monkeypatch.setitem(registry.MODELS[settings.PROMO_VEO_MODEL], "probe", {})
+    assert any("lacks current project evidence" in item for item in live_checks())
+    with pytest.raises(CinematicError, match="preflight"):
+        pipeline.generate(BRIEF, tmp_path, live=True)
     assert Journal(tmp_path).inspect()["status"] == "BLOCKED"
 
 
@@ -244,6 +261,16 @@ def test_treatment_schema_repair_keeps_timing_and_budget(tmp_path):
     assert result.source=="gemini" and result.shots==expected.shots
     assert budget.calls["gemini"]==2
     assert all(e["prompt_version"]=="treatment-v1.txt" and e["status"]=="completed" for e in budget.events)
+
+
+def test_release_eligible_requires_observed_review(tmp_path, monkeypatch):
+    """Simulation stays draft; live acceptance needs observed critic approval and clean gates."""
+    pipeline.generate(BRIEF, tmp_path, simulation=True, autonomous=True)
+    quality = json.loads((tmp_path / "quality_report.json").read_text())
+    assert quality["creative_review"] == "unverified"
+    assert quality["release_eligible"] is False
+    assert "multimodal final review" in quality["unverified_gates"]
+    assert Journal(tmp_path).inspect()["status"] == "REVIEW_DRAFT"
 
 
 def test_no_live_simulation_contamination(tmp_path, monkeypatch):

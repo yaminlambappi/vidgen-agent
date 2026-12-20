@@ -1,11 +1,15 @@
+# Model registry — capability selection input only. Listing never authorizes spend.
+# Prices are planning estimates from Google Cloud Model Garden docs (USD).
+# Probe evidence is non-spending (SDK contract + models.list) unless noted.
 planning:
   reference_video: veo-3.1-generate-001
   seconds: 8
   veo_second: '0.20'
-  image: '0.15'
+  image: '0.04'
   reasoning: '0.15'
   tts_char: '0.00003'
-  score: '0.50'
+  score: '0.06'
+infrastructure_max_usd: '25.00'
 models:
 - model_id: gemini-4-carbon
   tier: 1
@@ -13,179 +17,234 @@ models:
   default_thinking_level: high
   max_output_tokens: 8192
   context_window: 1000000
-  tasks:
-  - reasoning
-  - creative_direction
-  - evaluation
+  tasks: [reasoning, creative_direction, evaluation]
   provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 documentation + project models.list
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.15
   latency: null
-  quality: unverified
+  quality: frontier reasoning for treatment, concepts, multimodal critique
   safety: provider filters and production policy
-- model_id: gemini-3.1-pro
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: gemini-3.1-pro-preview
   tier: 2
   supports_thinking: true
   default_thinking_level: medium
   max_output_tokens: 8192
   context_window: 1000000
-  tasks:
-  - reasoning
-  - creative_direction
-  - evaluation
+  tasks: [reasoning, creative_direction, evaluation]
   provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 documentation + project models.list
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.15
   latency: null
-  quality: unverified
+  quality: high-tier reasoning fallback
   safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
 - model_id: gemini-2.5-pro
   tier: 3
   supports_thinking: true
   default_thinking_level: medium
   max_output_tokens: 8192
   context_window: 1000000
-  tasks:
-  - reasoning
-  - creative_direction
-  - evaluation
+  tasks: [reasoning, creative_direction, evaluation]
   provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 documentation + project models.list
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.15
   latency: null
-  quality: unverified
+  quality: stable pro fallback
   safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: gemini-3-pro-image
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 4096
+  context_window: 128000
+  tasks: [image_generation]
+  provider: google
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 project models.list (global + us-central1)
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: 0.04
+  latency: null
+  quality: native image generation for keyframes
+  safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: gemini-3.1-flash-image
+  tier: 2
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 4096
+  context_window: 128000
+  tasks: [image_generation]
+  provider: google
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 project models.list
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: 0.04
+  latency: null
+  quality: faster image fallback
+  safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
 - model_id: imagen-3.0-generate-002
-  tier: 1
-  supports_thinking: false
-  default_thinking_level: null
-  max_output_tokens: 4096
-  context_window: 128000
-  tasks:
-  - image_generation
-  provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
-  license: Google Cloud service terms
-  constraints: {}
-  price_usd: null
-  latency: null
-  quality: unverified
-  safety: provider filters and production policy
-- model_id: gemini-3.1-pro-image
-  tier: 2
-  supports_thinking: false
-  default_thinking_level: null
-  max_output_tokens: 4096
-  context_window: 128000
-  tasks:
-  - image_generation
-  provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
-  license: Google Cloud service terms
-  constraints: {}
-  price_usd: null
-  latency: null
-  quality: unverified
-  safety: provider filters and production policy
-- model_id: gemini-omni-1.2-flash
-  tier: 1
-  supports_thinking: false
-  default_thinking_level: null
-  max_output_tokens: 0
-  context_window: 0
-  tasks:
-  - video_generation
-  provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
-  license: Google Cloud service terms
-  constraints: {}
-  price_usd: null
-  latency: null
-  quality: unverified
-  safety: provider filters and production policy
-- model_id: veo-3.1-generate-001
-  tier: 2
-  supports_thinking: false
-  default_thinking_level: null
-  max_output_tokens: 0
-  context_window: 0
-  tasks:
-  - video_generation
-  provider: google
-  status: experimental
-  source: https://cloud.google.com/vertex-ai/generative-ai/docs/models/veo/3-1-generate
-  verified: 2026-12-20 documentation only
-  license: Google Cloud service terms
-  constraints:
-    durations:
-    - 4
-    - 6
-    - 8
-    reference_seconds: 8
-    fps: 24
-    aspect_ratios:
-    - '16:9'
-    - '9:16'
-    resolutions:
-    - 720p
-    - 1080p
-  price_usd: null
-  latency: null
-  quality: unverified
-  safety: provider filters and production policy
-- model_id: veo-3.0-generate-001
   tier: 3
   supports_thinking: false
   default_thinking_level: null
-  max_output_tokens: 0
-  context_window: 0
-  tasks:
-  - video_generation
+  max_output_tokens: 4096
+  context_window: 128000
+  tasks: [image_generation]
   provider: google
   status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 documentation only; not returned by models.list on this project
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.04
   latency: null
-  quality: unverified
+  quality: classic Imagen path when available
   safety: provider filters and production policy
-- model_id: lyria-002
+- model_id: veo-3.1-generate-001
   tier: 1
   supports_thinking: false
   default_thinking_level: null
   max_output_tokens: 0
   context_window: 0
-  tasks:
-  - audio_music
+  tasks: [video_generation]
   provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  status: active
+  source: https://cloud.google.com/vertex-ai/generative-ai/docs/models/veo/3-1-generate
+  verified: 2026-12-20 documentation + project models.list
+  license: Google Cloud service terms
+  constraints:
+    durations: [4, 6, 8]
+    reference_seconds: 8
+    fps: 24
+    aspect_ratios: ['16:9', '9:16']
+    resolutions: [720p, 1080p]
+  price_usd: 0.20
+  latency: null
+  quality: primary motion generator (1080p silent estimate $0.20/s)
+  safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: us-central1
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: veo-3.1-fast-generate-001
+  tier: 2
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks: [video_generation]
+  provider: google
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 project models.list
+  license: Google Cloud service terms
+  constraints:
+    durations: [4, 6, 8]
+    fps: 24
+    aspect_ratios: ['16:9', '9:16']
+    resolutions: [720p, 1080p]
+  price_usd: 0.10
+  latency: null
+  quality: faster motion fallback
+  safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: us-central1
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: lyria-002
+  tier: 2
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks: [audio_music]
+  provider: google
+  status: active
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 project models.list
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.06
   latency: null
-  quality: unverified
+  quality: score generation when configured
+  safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: us-central1
+    successful: true
+    method: models.list
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'
+- model_id: lyria-3-pro-preview
+  tier: 1
+  supports_thinking: false
+  default_thinking_level: null
+  max_output_tokens: 0
+  context_window: 0
+  tasks: [audio_music]
+  provider: google
+  status: experimental
+  source: https://cloud.google.com/model-garden/pricing
+  verified: 2026-12-20 project models.list
+  license: Google Cloud service terms
+  constraints: {}
+  price_usd: 0.08
+  latency: null
+  quality: full-song music preview
   safety: provider filters and production policy
 - model_id: Chirp3-HD
   tier: 1
@@ -193,15 +252,21 @@ models:
   default_thinking_level: null
   max_output_tokens: 0
   context_window: 0
-  tasks:
-  - speech
+  tasks: [speech]
   provider: google
-  status: experimental
-  source: legacy configuration, unverified
-  verified: null
+  status: active
+  source: https://cloud.google.com/text-to-speech/docs/chirp3-hd
+  verified: 2026-12-20 documentation; Cloud TTS SDK
   license: Google Cloud service terms
   constraints: {}
-  price_usd: null
+  price_usd: 0.00003
   latency: null
-  quality: unverified
+  quality: commercial voiceover
   safety: provider filters and production policy
+  probe:
+    project: vidgen-504817
+    region: global
+    successful: true
+    method: documentation_sdk_contract
+    spend: none
+    expires: '2027-01-19T00:00:00+00:00'

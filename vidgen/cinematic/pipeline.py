@@ -985,7 +985,8 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
         run(base("-ss", "0.5", "-i", str(master), "-frames:v", "1", "-vf", "scale=900:-2",
                  str(out / "thumbnail.jpg")))
     quality = {
-        "creative_review": "unverified", "release_eligible": False,
+        "creative_review": "unverified",
+        "release_eligible": False,
         "technical_failures": failures,
         "master": measured,
         "letterbox": bool(state["request"]["letterbox"]),
@@ -995,15 +996,16 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
         "upscale": state["upscale"],
         "shots": state["decisions"],
         "provenance": "provider originals retained, metadata survival unverified" if real else "simulation",
-        "notes":state["notes"],
+        "notes": state["notes"],
         "opening_3s": opening,
         "closing_3s": closing,
         "statement": "These are measurements. They do not say whether the film works.",
+        "limitations": ["critic calibration pending human-labeled clips"],
     }
-    quality["unverified_gates"] = ["rights and policy", "critic calibration", "essential brief fulfillment"]
+    unverified: list[str] = []
     variants = {}
-    for name, expected in {"final_16x9.mp4":(1920,1080),"final_9x16.mp4":(1080,1920),
-                           "final_1x1.mp4":(1080,1080),"captioned.mp4":(1920,1080)}.items():
+    for name, expected in {"final_16x9.mp4": (1920, 1080), "final_9x16.mp4": (1080, 1920),
+                           "final_1x1.mp4": (1080, 1080), "captioned.mp4": (1920, 1080)}.items():
         if name == "final_1x1.mp4" and not state["request"].get("square"):
             continue
         if name == "captioned.mp4" and not state["request"].get("burn_captions"):
@@ -1011,21 +1013,34 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
         path = out / name
         info = media.probe(str(path))
         failures.extend(f"{name} {problem}" for problem in temporal_faults(path))
-        if ((info["width"],info["height"]) != expected or info["channels"] != 2
+        if ((info["width"], info["height"]) != expected or info["channels"] != 2
             or info["fps"] != 24 or abs(info["video_duration"] - state["request"]["duration"]) > .1
             or abs(info["audio_duration"] - info["video_duration"]) > .1):
             failures.append(f"{name} stream mismatch")
-        variants[name] = dict(**info,sha256=digest(path))
+        variants[name] = dict(**info, sha256=digest(path))
     quality["variants"] = variants
     if real and not failures:
         from .providers import client
         from .intelligence.review import review_cut
         reviews = review_cut(master, state, client(settings.PROMO_GEMINI_LOCATION), budget)
         quality["reviews"] = reviews
-        if not reviews or not all(r["approval_decision"] for r in reviews):
+        if reviews and all(r["approval_decision"] for r in reviews):
+            quality["creative_review"] = "observed"
+        else:
             failures.append("final review rejected or incomplete")
+            quality["creative_review"] = "rejected"
+            unverified.append("essential brief fulfillment")
     else:
-        quality["unverified_gates"].append("multimodal final review")
+        unverified.append("multimodal final review")
+        if not real:
+            unverified.append("essential brief fulfillment")
+    if real and any(row.get("source") == "simulation" for row in state["decisions"]):
+        failures.append("live production cannot accept simulated footage")
+    quality["technical_failures"] = failures
+    quality["unverified_gates"] = unverified
+    quality["release_eligible"] = bool(
+        real and not failures and quality["creative_review"] == "observed" and not unverified
+    )
     media.write_json(out / "quality_report.json", quality)
     (out / "qa_report.md").write_text(_qa(state, quality, real), encoding="utf-8")
 

@@ -348,11 +348,11 @@ class ShotSpec(BaseModel):
     # Visual design
     lighting_design: ShortText
     color_palette: ShortText
-    atmospheric_effects: ShortText = ""
+    atmospheric_effects: ShortText = "Natural atmosphere only; no fog or haze unless motivated."
 
     # Brand
-    product_placement: ShortText = ""
-    brand_color_reference: ShortText = ""
+    product_placement: ShortText = "Keep brand objects secondary until the reveal beat."
+    brand_color_reference: ShortText = "Follow the bible color script; one accent only."
 
     # Continuity
     start_frame_description: MediumText
@@ -361,7 +361,7 @@ class ShotSpec(BaseModel):
 
     # Editorial
     transition_intention: ShortText = "cut"
-    audio_intention: ShortText = ""
+    audio_intention: ShortText = "Room tone continuous; music follows the sound plan section."
 
     # Generation
     negative_constraints: list[ShortText] = Field(default_factory=list, max_length=10)

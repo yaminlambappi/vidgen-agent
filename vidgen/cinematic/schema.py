@@ -585,6 +585,7 @@ def image_prompt(treatment: Treatment, shot: ShotPlan, candidate: int) -> str:
         "Higher angle, the subject against a larger empty field.",
     )
     style = treatment.style_bible
+    guidance = _shot_knowledge(treatment, shot)
     return (
         f"{subject_block(treatment)}\n"
         f"Look: {style.look}\n"
@@ -594,6 +595,7 @@ def image_prompt(treatment: Treatment, shot: ShotPlan, candidate: int) -> str:
         f"Motif: {style.motifs}\n"
         f"Shot {shot.index}, role {shot.role}. {shot.action}\n"
         f"Variation {candidate}: {variations[candidate - 1]}\n"
+        f"{guidance}"
         "Do not render lettering. Do not depict a real person's likeness. Do not reproduce a scene from any existing film."
     )
 
@@ -612,13 +614,26 @@ def motion_prompt(treatment: Treatment, shot: ShotPlan, take: int, mode: str) ->
         "extend": "Continue the motion from the supplied clip without resetting the scene.",
         "image_to_video": "Animate the supplied frame. Do not jump to a new scene.",
     }[mode]
+    guidance = _shot_knowledge(treatment, shot)
     return (
         f"{subject_block(treatment)}\n"
         f"{shot.action}\n"
         f"Motion take {take}: {motions[(take - 1) % len(motions)]} {bridge}\n"
         f"Style: {treatment.style_bible.look} {treatment.style_bible.lighting}\n"
+        f"{guidance}"
         "No dialogue, no readable text, no logos, no identifiable face."
     )
+
+
+def _shot_knowledge(treatment: Treatment, shot: ShotPlan) -> str:
+    """Retrieve one knowledge passage only for hero or reveal beats — never dump theory into every prompt."""
+    if not shot.hero and shot.section not in ("drop", "silence"):
+        return ""
+    from .intelligence.knowledge import detect_category, knowledge_block
+    category = detect_category(f"{treatment.device} {shot.action} {shot.role} {shot.intent or ''}")
+    topics = [shot.role, shot.intent or shot.section, "material", "restraint", "reveal"]
+    block = knowledge_block(category, topics=topics, max_entries=1)
+    return f"{block}\n" if block else ""
 
 
 def generation_mode(shot: ShotPlan, take: int, *, has_next: bool, has_previous: bool) -> str:

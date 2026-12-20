@@ -541,6 +541,7 @@ class TreatmentWriter:
             budget.checkpoint(operation,status="completed",model=settings.PROMO_GEMINI_MODEL,
                 prompt_version=version.name,tokens=getattr(getattr(response,"usage_metadata",None),"total_token_count",None))
             try:
+                from pydantic import ValidationError
                 plan = TreatmentPlan.model_validate_json(response.text or "")
                 if (plan.target_duration != duration or len(slots)!=len(plan.shots)
                         or any(s.index!=i or abs(s.start_sec-slot["start"])>.001 or
@@ -554,10 +555,11 @@ class TreatmentWriter:
                     plan.sound_design.silence_end_sec != sound.silence["end"]):
                     raise ValueError("silence interval differs from the score map")
                 return plan.model_copy(update={"source":"gemini"})
-            except ValueError as exc:
+            except (ValueError, ValidationError) as exc:
                 if attempt:
                     raise CinematicError("treatment schema or timing unresolved") from exc
-                prompt += "\nCorrect the response schema and match the supplied timing exactly."
+                prompt += ("\nCorrect the response schema and match the supplied timing exactly. "
+                           "Every shot field must be a non-empty creative string; do not leave blanks.")
         raise CinematicError("treatment unavailable")
 
     def _offline(self, bible: ProductionBible, concept: CinematicConcept, duration: int) -> TreatmentPlan:
@@ -629,9 +631,16 @@ class TreatmentWriter:
                 camera_movement=movements[i % len(movements)],
                 lighting_design=f"{'Motivated practical source, full light, high contrast' if is_hero else 'Single motivated source, shadow retained'}",
                 color_palette=color_script_for(bible.brand_profile.personality.tone_of_voice),
+                atmospheric_effects="Dust in a motivated shaft of light" if is_hero else "Quiet air; no decorative haze",
+                product_placement="Hero object owns the frame at the drop" if is_hero else "Object present but not centered until payoff",
+                brand_color_reference=color_script_for(bible.brand_profile.personality.tone_of_voice)[:120],
                 start_frame_description=f"Frame opens on: {arc_beats[min(int(i * len(arc_beats) / shot_count), len(arc_beats) - 1)][1][:100]}",
                 end_frame_description=f"Frame settles on the {'hero reveal' if is_hero else 'next beat entrance'}",
                 transition_intention="cut" if i < len(raw_shots) - 1 else "fade_out",
+                audio_intention=(
+                    f"Section '{sound_plan.sections[min(len(sound_plan.sections)-1, i * len(sound_plan.sections) // max(1, shot_count))].name}': "
+                    f"{'hold silence then impact' if is_hero else 'continuous room tone under sparse score'}"
+                ),
                 negative_constraints=[
                     "readable text, logos, watermarks",
                     "identifiable real person",

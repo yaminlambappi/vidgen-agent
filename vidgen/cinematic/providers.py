@@ -58,8 +58,9 @@ def choose_image_model(names: list[str]) -> str:
     if configured:
         return configured
     preferences = (
-        "gemini-3.1-pro-image",
         "gemini-3-pro-image",
+        "gemini-3.1-flash-image",
+        "gemini-3.1-pro-image",
         "imagen-3.0-generate-002",
     )
     for preference in preferences:
