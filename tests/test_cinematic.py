@@ -108,6 +108,25 @@ def test_cinematic_cap_defaults_to_300_and_stops_at_the_cap(monkeypatch):
         strict.reserve("gemini", "b", 1)
 
 
+def test_shared_owner_budget_allows_infrastructure_reservations_per_production(tmp_path, monkeypatch):
+    from vidgen.cinematic import pipeline
+    from vidgen.model_registry import CONFIG
+
+    monkeypatch.setitem(CONFIG, "infrastructure_max_usd", "25.00")
+    ledger_path = tmp_path / "owner-allowance.json"
+    first = pipeline._budget(True, 250, 10)
+    first.journal = ledger_path
+    first.reserve("infrastructure", "infrastructure/production-1")
+
+    second = pipeline._budget(True, 250, 10)
+    second.journal = ledger_path
+    second.reserve("infrastructure", "infrastructure/production-2")
+
+    assert second.limits["infrastructure"] == 10
+    assert second.calls["infrastructure"] == 2
+    assert float(second.total) == 50
+
+
 def test_first_last_and_extend_are_passed_to_veo(tmp_path, monkeypatch):
     from vidgen.providers.video import VeoVideoGenerator
 

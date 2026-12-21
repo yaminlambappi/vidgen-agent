@@ -1,5 +1,17 @@
 # VidGen Production Continuation Ledger
 
+## 2026-12-21 · Shared owner infrastructure reservation fix
+
+User-provided Cloud Shell evidence for owner run `lamlab-video-2026-12-21` showed an interrupted 45-second live attempt and a second blocked attempt. The first production remained `running` after Ctrl-C. Its shared ledger recorded a $25 infrastructure reservation, one completed Gemini reservation of $0.15, and one still-reserved Gemini operation of $0.15. The second production was `BLOCKED` with `BudgetExhausted` before it submitted another generation request. No Veo reservation or video output was recorded. Actual billing for the interrupted request remains unverified.
+
+### Cause and fix
+
+`vidgen/cinematic/pipeline.py` configured the infrastructure call ceiling as one for the entire owner grant, while the allowance ledger is intentionally shared across productions. A second production under that grant therefore failed before generation, even though its aggregate dollar cap had room. The cinematic budget now derives the infrastructure call ceiling from the authorized budget and registered infrastructure reserve. Each production still reserves its own exposure, and the shared dollar governor remains the aggregate hard stop. Existing reserved and uncertain operations are not released or retried by this change.
+
+### Validation and next action
+
+`python3 -m pytest -q tests/test_cinematic.py` passed (14 tests; one Python 3.10 support warning). No live provider calls were made for this code change. To retry, pull this fix into Cloud Shell, retain the same owner run ID and the user-authorized $250 total cap, and use a fresh output directory; do not resume the stale interrupted job. The existing $0.15 Gemini reservation remains part of the shared allowance until billing can be reconciled.
+
 ## 2026-12-21 · Speech and score recovery before mixing
 
 This milestone extends the finishing work below. Offline regression tests, local renders and mocked provider recovery are verified. No live API, cloud probe, provider reservation, purchase, commit or deployment was performed. Actual provider spend was $0. Live and human acceptance are pending.

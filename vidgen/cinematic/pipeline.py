@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -313,12 +314,17 @@ def _check_picks(out: Path, rows: list[Data], key: str, picks: dict[str | int, i
 
 def _budget(real: bool, limit: float, veo_takes: int) -> Budget:
     from vidgen.model_registry import CONFIG
+    infrastructure_rate = Decimal(str(CONFIG.get("infrastructure_max_usd") or 0))
+    infrastructure_calls = (
+        max(1, int(Decimal(str(limit)) // infrastructure_rate))
+        if infrastructure_rate > 0 else 1
+    )
     return Budget(
         real, budget_usd=limit, max_veo_clips=veo_takes, veo_guard=int(settings.CINEMATIC_MAX_VEO_CLIPS),
         gemini_limit=int(settings.CINEMATIC_MAX_GEMINI_CALLS), image_limit=int(settings.CINEMATIC_MAX_IMAGE_CALLS),
         inclusive_cap=True,
         extra_providers={
-            "infrastructure": (1, str(CONFIG.get("infrastructure_max_usd") or 0)),
+            "infrastructure": (infrastructure_calls, str(infrastructure_rate)),
             "lyria": (2, settings.CINEMATIC_LYRIA_USD),
             "upscale": (4, settings.CINEMATIC_UPSCALE_USD),
         },
