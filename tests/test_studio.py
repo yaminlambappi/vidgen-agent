@@ -41,6 +41,7 @@ def test_cli_plan_resume_and_cancel(tmp_path, monkeypatch):
             pytest.fail("cancelled production ran")
 
 
+@pytest.mark.usefixtures("offline_project")
 def test_live_fails_before_clients(tmp_path, monkeypatch):
     for name, val in dict(FILM_MODE="production", ALLOW_REAL_GENERATION=True,
                           OWNER_RUN_ID=f"offline-{tmp_path.name}", OWNER_BUDGET_USD="300").items():
@@ -56,6 +57,7 @@ def test_live_fails_before_clients(tmp_path, monkeypatch):
     assert Journal(tmp_path).inspect()["status"] == "FAILED"
 
 
+@pytest.mark.usefixtures("offline_project")
 def test_live_preflight_blocks_without_probe_evidence(tmp_path, monkeypatch):
     for name, val in dict(FILM_MODE="production", ALLOW_REAL_GENERATION=True,
                           OWNER_RUN_ID=f"offline-{tmp_path.name}", OWNER_BUDGET_USD="300").items():

@@ -22,7 +22,7 @@ class MockVideoGenerator(VideoGenerator):
 
 
 class VeoVideoGenerator(VideoGenerator):
-    def __init__(self):
+    def __init__(self) -> None:
         self.client = genai.Client(
             vertexai=True,
             project=settings.GOOGLE_CLOUD_PROJECT,

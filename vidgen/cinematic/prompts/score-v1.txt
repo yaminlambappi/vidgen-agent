@@ -1,0 +1,3 @@
+Compose an original instrumental score for this film. Follow the supplied tempo, section boundaries, impact points and silence. Leave room for speech. Do not quote an existing melody or include vocals. Return only the instrumental audio.
+Sound plan
+{plan}

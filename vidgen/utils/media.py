@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 _MEAN_VOLUME = re.compile(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?)|inf) dB")
 _MAX_VOLUME = re.compile(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?)|inf) dB")
@@ -43,7 +44,7 @@ def base(*args: str) -> list[str]:
     return [ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", *args]
 
 
-def probe(path: str) -> dict:
+def probe(path: str) -> dict[str, Any]:
     binary = shutil.which("ffprobe")
     if not binary:
         raise IntegrityError("ffprobe is required")
@@ -69,7 +70,7 @@ def probe(path: str) -> dict:
         fps = float(Fraction(rate))
     except (ValueError, ZeroDivisionError):
         fps = 0.0
-    def seconds(stream, key, fallback=0):
+    def seconds(stream: dict[str, Any] | None, key: str, fallback: float = 0) -> float:
         try:
             return float((stream or {}).get(key, fallback))
         except (TypeError, ValueError):
@@ -87,6 +88,7 @@ def probe(path: str) -> dict:
         "fps": fps,
         "sar": video.get("sample_aspect_ratio") or "1:1",
         "video_codec": video.get("codec_name") or "",
+        "audio_codec": (audio or {}).get("codec_name") or "",
         "has_audio": audio is not None,
         "sample_rate": int((audio or {}).get("sample_rate") or 0),
         "channels": int((audio or {}).get("channels") or 0),
@@ -95,7 +97,7 @@ def probe(path: str) -> dict:
 
 
 def duration(path: str) -> float:
-    return probe(path)["duration"]
+    return float(probe(path)["duration"])
 
 
 def volume_levels(path: str, start: float = 0, length: float | None = None) -> tuple[float, float]:
@@ -107,7 +109,7 @@ def volume_levels(path: str, start: float = 0, length: float | None = None) -> t
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=300)
     err = (proc.stderr or b"").decode("utf-8", "replace")
 
-    def _parse(match: re.Match | None) -> float:
+    def _parse(match: re.Match[str] | None) -> float:
         if not match or match.group(1) == "inf":
             return -99.0
         return float(match.group(1))
@@ -140,7 +142,7 @@ def _signalstats_series(path: Path) -> tuple[list[float], list[float], bool, int
 NEAR_FROZEN_YDIF_THRESHOLD = 0.5
 
 
-def measure_frozen_frames(path: Path, threshold: float = NEAR_FROZEN_YDIF_THRESHOLD) -> dict:
+def measure_frozen_frames(path: Path, threshold: float = NEAR_FROZEN_YDIF_THRESHOLD) -> dict[str, float]:
     """Measure near-frozen frame percentage using frame-to-frame luma change (ffmpeg signalstats YDIF)."""
     ydifs, _yavgs, _has_black, rc = _signalstats_series(path)
     if rc != 0 or len(ydifs) < 2:

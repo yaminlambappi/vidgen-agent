@@ -46,7 +46,7 @@ def _write_stub_media(local_path: str, ext: str) -> None:
 
 
 class CloudStorageProvider(StorageProvider):
-    def __init__(self):
+    def __init__(self) -> None:
         self._client = gcs.Client(project=settings.GOOGLE_CLOUD_PROJECT)
 
     def _blob(self, remote_path: str):

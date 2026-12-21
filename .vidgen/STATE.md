@@ -1,5 +1,102 @@
 # VidGen Production Continuation Ledger
 
+## 2026-12-21 · Speech and score recovery before mixing
+
+This milestone extends the finishing work below. Offline regression tests, local renders and mocked provider recovery are verified. No live API, cloud probe, provider reservation, purchase, commit or deployment was performed. Actual provider spend was $0. Live and human acceptance are pending.
+
+### Cause and implementation
+
+- At `810dad4`, `vidgen/cinematic/pipeline.py` lines 886–898 masked music exceptions by changing soundtracks. Lines 928–936 accepted unverified voice bytes. `vidgen/cinematic/providers.py` lines 189–196 wrote the score without completing the allowance record. In a local reproduction, invalid mocked voice bytes were returned with the charge still marked reserved.
+- A transport fixture in Google GenAI 2.20.0 exposed two POST attempts on one mocked 503, even with the parent client configured for one attempt. With the separate interactions retry policy disabled, the installed SDK sent one intercepted POST per scenario. The fixture blocked socket connections. See [model limits](../docs/model_limits.md).
+- `vidgen/cinematic/audio_sources.py`, `budget.py`, `journal.py` and `pipeline.py` preserve intent, reservation, response hash, optional receipt ID and verified source metadata. Recovery covers interruption before the mix, either side of renaming the WAV and the gap between ledger and SQLite commits. Changed grants, uncertain submissions, silent or damaged WAVs and changed audio settings block unsafe reuse. Unavailable local decoders can retry validation without requesting audio again.
+- `providers.py` requests inline PCM-compatible WAV scores and synchronous speech. `prompts/score-v1.txt` versions the score instructions. `schema.py` and `pipeline.py` account for narration, configured score and infrastructure in the plan. They reject overlong narration before generation. `vidgen/model_registry.py` checks the exact voice, project evidence, region and reservation rate. `vidgen/utils/media.py` records the audio codec.
+- `tests/test_audio_sources.py`, `tests/conftest.py` and `tests/test_studio.py` use local audio, mock SDK and storage boundaries, SQLite and temporary registry evidence. The production entry point restored a staged response before any new reservation. An interrupted submission returned `BLOCKED` without a second reservation or deliverables. [ADR 003](../docs/decisions/003-audio-sources.md) documents the transition, migration and rollback. No existing source files or media were deleted.
+
+### Render and resume evidence
+
+`out/verification-audio-recovery/captioned.mp4` is a five-second local animation with eSpeak narration. The master, wide, portrait, square and captioned MP4s each decoded to 120 frames with 48 kHz stereo AAC. Each measured −14.45 LUFS, −2.61 dBTP and 3.1 LU of loudness range. A frame at 3.9 seconds showed the complete caption “Glass holds the light.” below the vessel. The CLI resumed without changing any of the 15 reported artifact hashes or modification times, or the archived mix hash or modification time. The five stems, SRT and VTT files remain alongside `production_report.json`, `quality_report.json` and the editable timeline. The report shows `REVIEW_DRAFT`, no technical failures, no provider audio operations and zero reserved dollars.
+
+Across this draft and the three below, 16 MP4 exports passed the local technical checks. Two jobs use calibration bars and two use the existing procedural glass animation. No live model or human preference benchmark was run. The two failures in the baseline and the repair results below measure technical regression only.
+
+### Commands and checks
+
+The current Python 3.11.18 test interpreter used locally cached packages with pytest 9.2.0, Pillow 13.0.0 and Cloud Text-to-Speech 2.38.0. These differ from the repository pins. The repository `.venv` has pytest 8.3.2, Pillow 11.3.0 and Text-to-Speech 2.37.0 on Python 3.10.12. Both environments use Google GenAI 2.20.0. Neither proves a dependency-matched Python 3.11 deployment.
+
+```bash
+export FILM_MODE=simulation ALLOW_REAL_GENERATION=false
+.venv/bin/python -m vidgen "Glass holds the light. A glassworker shapes a vessel at dawn." --tone warm --duration 5 --simulation --voiceover --burn-captions --stems --square --out out/verification-audio-recovery
+.venv/bin/python -m vidgen --resume --simulation --out out/verification-audio-recovery
+.venv/bin/python -m vidgen --inspect --out out/verification-audio-recovery
+export PYTHON_DOTENV_DISABLED=1 GOOGLE_CLOUD_PROJECT=test-offline
+python -m pytest -q --tb=short
+python -m pytest -q --tb=short tests/test_audio_sources.py
+.venv/bin/python -m pytest -q --tb=short tests/test_audio_sources.py
+python -m pytest -q --tb=short --ignore=tests/test_integration_e2e.py --ignore=tests/test_cinematic.py
+python -m mypy --strict --follow-imports=silent vidgen/cinematic/media.py vidgen/cinematic/pipeline.py tests/test_audio_mastering.py vidgen/cinematic/{audio_sources,budget,journal}.py vidgen/model_registry.py tests/test_audio_sources.py vidgen/cinematic/{providers,schema}.py vidgen/utils/media.py tests/conftest.py
+ruff check --target-version py310 --select F,E9 $(git diff --name-only -- '*.py') tests/test_audio_sources.py vidgen/cinematic/audio_sources.py tests/conftest.py
+git diff --check
+```
+
+- Python 3.11 passed 163 tests in 407.26 seconds with normal local configuration. The final test inventory grew to 167 during that run. The four additional cases cover three intercepted SDK responses and an unavailable decoder. All 22 audio source tests passed in both environments, in 15.75 seconds and 11.63 seconds respectively. The repository environment emitted two Python version warnings. These suites overlap.
+- Strict mypy passed the 12 explicitly listed files. An additional check of `vidgen/providers/video.py`, `vidgen/providers/storage.py`, `vidgen/utils/evidence.py` and `tests/test_integration_e2e.py` reported 83 existing diagnostics, down from 87 at the baseline. Ruff syntax and Pyflakes checks passed. The broader lint configuration reports 89 diagnostics across the expanded change set, down from 117 at baseline.
+
+### Remaining gates
+
+The default voice family differs from the registry speech entry. Live narration requires current evidence for the exact configured voice. The checked-in documentation record does not provide it. Live model access, the score endpoint and audio format, pricing, storage, billing and voice performance remain unverified. Preserve received files and the corresponding allowance for manual reconciliation when the result is ambiguous. A missing file cannot establish whether a charge occurred. Further offline work can extend the same interruption tests to other synchronous provider operations. Verify model access, costs and creative performance separately under explicit authorization before any release claim.
+
+## 2026-12-21 · Offline finishing and recovery
+
+Current milestone is technical verification of the audio path. Live phase acceptance and human evaluation remain pending. This session used only local processing and mocked provider calls. Actual provider spend and reservations were $0. No live model, project access, pricing or billing was verified. Previous budget examples and proposed run IDs confer no authorization.
+
+### Evidence
+
+At baseline `810dad4`, `vidgen/cinematic/media.py` lines 472–488 checked hypothetical output levels and discarded the measured loudness. `vidgen/cinematic/pipeline.py` lines 220–223 reused a failed delivery when hashes matched, and lines 1016–1024 checked variant stream metadata without checking levels. The same two 30-second regression renders failed at −12.59 LUFS and −0.79 dBTP. See [ADR 002](../docs/decisions/002-soundtrack.md) for the change, migration behavior and rollback.
+
+- `vidgen/cinematic/media.py` measures decoded input levels, corrects from original PCM, checks AAC before assembly and shares the approved track across renders.
+- `vidgen/cinematic/pipeline.py` checkpoints the mix and stems, verifies per-export audio and limits delivery to expected outputs. A picture interruption reuses the mix on matching inputs and hashes.
+- `tests/test_audio_mastering.py` and `tests/test_integration_e2e.py` cover the saved waveform, overshoot, nonfinite readings, failed correction, actual AAC, per-export measurements, interruption and damaged stems.
+- Type annotations cover the renderer, pipeline, provider constructors and evidence export. README and ADR 002 describe operation and recovery. No files were removed. No commit or deployment was made.
+
+| Local simulation directory | Frames decoded | Exports | LUFS | dBTP |
+|---|---:|---:|---:|---:|
+| `out/verification-audio-30s/` | 720 | 3 | −14.38 | −2.56 |
+| `out/verification-audio-pottery/` | 360 | 5 | −14.32 | −2.55 |
+| `out/verification-audio-glass/` | 120 | 3 | −14.21 | −2.77 |
+
+All three are `REVIEW_DRAFT` with zero technical failures. Each directory has `master.mp4`, `quality_report.json`, `production_report.json`, `timeline.json`, `contact_sheet.jpg` and `finish/mix.m4a`. The 30-second run resumed from a copy of the failed baseline fixture. Its original exports remain under `revisions/`. SHA-256 checks confirmed the 42 takes and sidecars were unchanged. Repeating CLI resume for each draft with the finish function guarded verified 30 file hashes and modification times without re-rendering. In a separate copy of the glass draft, replacing the portrait MP4 with corrupt bytes triggered archival and a successful rebuild without repeating the mix or generating takes.
+
+The first two simulations use moving calibration bars. The pottery demo includes local eSpeak narration, five 15-second WAV stems, SRT/VTT and burned subtitles. A frame at 13 seconds showed both caption lines. The glass brief uses an existing procedural animation. Its contact sheet shows a vessel changing silhouette and color. These checks establish no provider, acting or artistic performance. Seven additional local mix checks from 5 to 60 seconds passed. The same 30-second source encoded with FFmpeg 7.0.2 measured −14.37 LUFS and −2.10 dBTP.
+
+### Reproduce offline
+
+Run from the repository root. The repository virtual environment uses Python 3.10.12. The Python 3.11.18 checks used a temporary environment with locally cached packages, including Pillow 13.0.0 outside the requirements range. The repository environment uses Pillow 11.3.0. FFmpeg and ffprobe were 4.4.2 except for the additional FFmpeg 7.0.2 encoder checks.
+
+```bash
+export FILM_MODE=simulation ALLOW_REAL_GENERATION=false
+.venv/bin/python -m pytest -q --tb=short
+python -m mypy --strict --follow-imports=silent vidgen/cinematic/media.py vidgen/cinematic/pipeline.py tests/test_audio_mastering.py
+python -m pytest -q tests/test_audio_mastering.py tests/test_integration_e2e.py::test_soundtrack_resume_after_interrupted_render tests/test_studio.py tests/test_autonomy.py --tb=short
+python -m vidgen "An artisan pottery vessel catches morning light." --simulation --duration 15 --tone quiet --voiceover --burn-captions --stems --square --out out/verification-audio-pottery
+python -m vidgen "A glassworker blows a molten vessel at dawn." --tone warm --duration 5 --simulation --out out/verification-audio-glass
+python -m vidgen --simulation --resume --out out/verification-audio-30s
+python -m vidgen --inspect --out out/verification-audio-30s
+```
+
+### Results and remaining work
+
+- Baseline `.venv/bin/python -m pytest -q --tb=short` at `810dad4` returned 136 passes and 2 failures. Both failures were in the 30-second render checks.
+- The expanded repository suite passed all 145 tests in 313.91 seconds. Google API Core emitted one warning about the repository environment using unsupported Python 3.10.12.
+- Python 3.11 ran `python -m pytest -q --tb=short` with 144 passes before the additional interruption test. The focused command above passed all 38 checks after that test was added. FFmpeg 7.0.2 also passed all 8 tests in `tests/test_audio_mastering.py`.
+- Strict mypy passed the three specified files. Imported modules were followed silently. Ruff syntax and Pyflakes checks passed with `ruff check --select F,E9 $(git diff --name-only -- '*.py')`. The broader lint configuration still reports 40 existing diagnostics across these files, down from 61 on the baseline. No new diagnostic was identified in a comparison by file, rule and message.
+- Pre-mix recovery was addressed in the later milestone above. Validate critic calibration and technical gates on authorized live footage before claiming live quality. This run did not test the historical Cloud Shell environment or FFmpeg 6.1.1.
+
+---
+
+<details>
+<summary>Historical handoff, superseded by the evidence above</summary>
+
+Statements below about access, authorization, projected outputs and readiness were recorded by prior sessions. They are not current operational evidence or permission to spend.
+
 ## Phase 2: Real Cinematic Production — BLOCKED (External Dependency)
 
 **Status**: Pilot plan generated, live execution blocked on Gemini API access  
@@ -439,3 +536,5 @@ grep -A 20 "Cost Ledger" out/pilot-pottery/production_report.md
 ---
 
 **Status**: Waiting on GCP API restoration. No code changes needed.
+
+</details>

@@ -5,6 +5,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from PIL import Image, ImageDraw
 
@@ -61,7 +62,8 @@ def subject_motion(path, quiet=False):
             "limitation": "Translation compensation cannot establish anatomy or distinguish zoom from deformation."}
 
 
-def export_evidence(path, timeline, expected_frames, sheet, fps=24):
+def export_evidence(path: Path, timeline: list[dict[str, Any]], expected_frames: int,
+                    sheet: Path, fps: int = 24) -> dict[str, Any]:
     """Decode all frames; keep cut neighbors and midpoints only, in chronological order."""
     if not timeline or timeline[0]["first"] != 0 or timeline[-1]["end"] != expected_frames or any(
         a["end"] != b["first"] for a, b in zip(timeline, timeline[1:])

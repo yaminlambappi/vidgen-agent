@@ -2,15 +2,25 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 from pathlib import Path
-import math
+from tempfile import TemporaryDirectory
+from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageStat
+from pydantic import BaseModel, ConfigDict
 
 from vidgen.config import settings
-from vidgen.utils.media import ENCODE, _signalstats_series, measure_frozen_frames, base, probe, run
 from vidgen.utils.audio import AUDIO, choose_music, load_sfx_library, loudness
+from vidgen.utils.media import (
+    ENCODE,
+    _signalstats_series,
+    base,
+    measure_frozen_frames,
+    probe,
+    run,
+)
 
 from .schema import (
     MAX_WINDOW,
@@ -63,13 +73,13 @@ def paint_still(path: Path, shot: int, candidate: int, focal: tuple[float, float
     image.save(path, quality=92)
 
 
-def measure_still(path: Path) -> dict:
+def measure_still(path: Path) -> dict[str, float]:
     with Image.open(path) as image:
         stat = ImageStat.Stat(image.convert("L"))
     return {"contrast": round(float(stat.stddev[0]), 3), "mean_luma": round(float(stat.mean[0]), 3)}
 
 
-def rank_stills(measured: list[dict]) -> list[dict]:
+def rank_stills(measured: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ordered = sorted(measured, key=lambda item: (-item["contrast"], item["index"]))
     ranks = {item["index"]: rank for rank, item in enumerate(ordered, 1)}
     top = ordered[0]["index"]
@@ -94,7 +104,7 @@ def simulate_take(path: Path, seed: int, seconds: float = 8.0) -> None:
     ))
 
 
-def best_window(path: Path, length: float) -> dict:
+def best_window(path: Path, length: float) -> dict[str, float]:
     """Pick a motion window of the planned length inside the clip. Never return the whole clip."""
     if not MIN_WINDOW - 0.02 <= length <= MAX_WINDOW + 0.02:
         raise CinematicError(f"window length {length} is outside {MIN_WINDOW}-{MAX_WINDOW}s")
@@ -177,7 +187,7 @@ def render_title_card(request: CinematicRequest, size: tuple[int, int], dest: Pa
     image.save(dest)
 
 
-def render_piece(src: Path, dest: Path, shot: ShotPlan, window: dict, *,
+def render_piece(src: Path, dest: Path, shot: ShotPlan, window: dict[str, float], *,
                  canvas: tuple[int, int], focal_zoom: float, letterbox: bool,
                  title: Path | None) -> None:
     info = probe(str(src))
@@ -215,12 +225,12 @@ def assemble(pieces: list[Path], mix: Path, dest: Path, seconds: float) -> None:
     run(base("-f", "concat", "-safe", "0", "-i", str(listing), "-i", str(mix),
              "-map", "0:v:0", "-map", "1:a:0", "-t", f"{seconds:.3f}",
              *ENCODE, "-preset", "ultrafast", "-crf", "18",
-             "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart", str(dest)))
+             "-c:a", "copy", "-movflags", "+faststart", str(dest)))
 
 
 def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
-                     score_path: Path | None = None, voice_path: Path | None = None, *, stems: bool = False, cuts: list[float] | None = None) -> tuple[Path, dict]:
-    track = {"path": score_path, "title": "lyria", "license": "generated", "source": "lyria"} if score_path else choose_music(tone)
+                     score_path: Path | None = None, voice_path: Path | None = None, *, stems: bool = False, cuts: list[float] | None = None) -> tuple[Path, dict[str, Any]]:
+    track: dict[str, Any] = {"path": score_path, "title": "lyria", "license": "generated", "source": "lyria"} if score_path else choose_music(tone)
     sfx = load_sfx_library()
     voice = None
     if voice_path:
@@ -292,7 +302,7 @@ def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
     raw = root / "mix-raw.wav"
     master = root / "mix.wav"
     run(base(*inputs, "-filter_complex", ";".join(filters), "-map", "[m]", *AUDIO, str(raw), *stem_outputs))
-    _master_loudness(raw, master, seconds)
+    _master_audio_for_encoding(raw, seconds, dest=master)
     return master, {
         "voice_window": voice, "stems":stem_names,
         "music_in": offset,
@@ -305,12 +315,10 @@ def build_soundtrack(plan: SoundPlan, tone: str, seconds: float, root: Path,
     }
 
 
-def measure_master(path: Path) -> dict:
+def measure_master(path: Path) -> dict[str, float]:
     info = probe(str(path))
-    stats = loudness(path)
+    levels = measure_audio(path)
     frozen = measure_frozen_frames(path)
-    if not all(math.isfinite(float(stats[k])) for k in ("input_i", "input_tp", "input_lra")):
-        raise CinematicError("unverified audio measurements")
     return {
         "channels": info["channels"],
         "duration_sec": round(float(info["video_duration"]), 3),
@@ -318,15 +326,13 @@ def measure_master(path: Path) -> dict:
         "width": info["width"],
         "height": info["height"],
         "fps": round(float(info["fps"]), 3),
-        "audio_loudness_lufs": round(float(stats["input_i"]), 2),
-        "audio_true_peak_dbtp": round(float(stats["input_tp"]), 2),
-        "audio_lra_lu": round(float(stats["input_lra"]), 2),
+        **levels.model_dump(),
         "frozen_frame_pct": frozen["frozen_frame_pct"],
         "mean_ydif": frozen["mean_ydif"],
     }
 
 
-def span_measurement(path: Path, start: float, length: float, dest: Path) -> dict:
+def span_measurement(path: Path, start: float, length: float, dest: Path) -> dict[str, float]:
     run(base("-ss", f"{start:.3f}", "-i", str(path), "-t", f"{length:.3f}", "-an",
              *ENCODE, "-preset", "ultrafast", str(dest)))
     frozen = measure_frozen_frames(dest)
@@ -367,11 +373,13 @@ def add_whooshes(plan: SoundPlan, treatment: Treatment, base_mix: Path, root: Pa
     dest = root / "mix-whoosh.wav"
     run(base(*inputs, "-filter_complex", ";".join(filters), "-map", "[m]", *AUDIO, str(dest)))
     mastered = root / "mix.wav"
-    _master_loudness(dest, mastered, seconds)
+    _master_audio_for_encoding(dest, seconds, dest=mastered)
     return mastered
 
 
-def _encode_piece(src, dest, start, end, dur, hero, scale_w, scale_h, left, top, crop_size, pad, title) -> None:
+def _encode_piece(src: Path, dest: Path, start: float, end: float, dur: float, hero: bool,
+                  scale_w: int, scale_h: int, left: int, top: int, crop_size: tuple[int, int],
+                  pad: tuple[int, int] | None, title: Path | None) -> None:
     if hero:
         slow_out = dur * 0.45
         slow_speed = 0.8
@@ -408,95 +416,95 @@ def _encode_piece(src, dest, start, end, dur, hero, scale_w, scale_h, left, top,
              *ENCODE, "-preset", "ultrafast", "-crf", "18", str(dest)))
 
 
-def _master_loudness(raw: Path, dest: Path, seconds: float) -> None:
-    """Normalize WAV mix to -14 LUFS with conservative limiting for headroom.
-    
-    Uses two-pass normalization: first pass sets LUFS, second pass corrects if needed.
-    Applies strict limiting at 0.65 to provide headroom for encoding oversampling.
-    """
-    scan = loudness(raw)
-    gain = -14.0 - float(scan["input_i"])
-    # First pass: normalize with conservative limiter (threshold 0.65 = -3.7 dBFS)
-    # This provides headroom for the true-peak limiter in final mastering
-    run(base("-i", str(raw), "-af", 
-             f"volume={gain:.4f}dB,alimiter=limit=0.65:attack=2:release=50:level=0",
-             *AUDIO, "-t", f"{seconds:.3f}", str(dest)))
-    measured = loudness(dest)
-    residual = -14.0 - float(measured["input_i"])
-    if abs(residual) >= 0.25:
-        corrected = dest.with_name("mix-corrected.wav")
-        run(base("-i", str(dest), "-af", 
-                 f"volume={residual:.4f}dB,alimiter=limit=0.65:attack=2:release=50:level=0",
-                 *AUDIO, "-t", f"{seconds:.3f}", str(corrected)))
-        corrected.replace(dest)
+class AudioLevels(BaseModel):
+    """Levels of a decoded file, using the input side of FFmpeg's loudnorm scan."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+    audio_loudness_lufs: float
+    audio_true_peak_dbtp: float
+    audio_lra_lu: float
+
+    def failures(self) -> list[str]:
+        issues = []
+        if abs(self.audio_loudness_lufs + 14) > 1:
+            issues.append(f"integrated loudness {self.audio_loudness_lufs} LUFS is outside -14 +/- 1")
+        if self.audio_true_peak_dbtp >= -1:
+            issues.append(f"true peak {self.audio_true_peak_dbtp} dBTP is not below -1")
+        return issues
 
 
-def _master_audio_for_encoding(audio_path: Path, duration_seconds: float, target_lufs: float = -14.0, 
-                               target_tp: float = -2.0) -> Path:
-    """Final audio mastering stage applied to WAV before final muxing.
-    
-    Ensures both integrated loudness and true-peak targets with conservative margin.
-    Returns the path to the mastered audio file (may replace input or return a new file).
-    
-    Args:
-        audio_path: Input WAV file path
-        duration_seconds: Expected duration (for trimming)
-        target_lufs: Target integrated loudness (-14 LUFS typical)
-        target_tp: Target true peak (-2.0 dBTP for safety margin below -1.0 gate)
-    """
+def measure_audio(path: Path) -> AudioLevels:
+    try:
+        stats = loudness(path)
+        return AudioLevels(
+            audio_loudness_lufs=float(stats["input_i"]),
+            audio_true_peak_dbtp=float(stats["input_tp"]),
+            audio_lra_lu=float(stats["input_lra"]),
+        )
+    except (KeyError, ValueError, TypeError) as exc:
+        raise CinematicError(f"unverified audio measurements for {path.name}") from exc
+
+
+def _master_audio_for_encoding(audio_path: Path, duration_seconds: float, target_lufs: float = -14.0,
+                               target_tp: float = -2.0, *, dest: Path | None = None) -> Path:
+    """Correct gain from the original PCM on every pass so limiting never compounds."""
     if not audio_path.exists():
         raise CinematicError(f"Cannot master non-existent audio {audio_path}")
-    
-    # First measure current state
-    current = loudness(audio_path)
-    current_lufs = float(current.get("input_i", 0))
-    current_tp = float(current.get("input_tp", 0))
-    
-    # Only apply mastering if either metric is out of spec
-    needs_mastering = abs(current_lufs - target_lufs) > 0.5 or current_tp >= target_tp
-    
-    if not needs_mastering:
-        # Already in spec, no mastering needed
-        return audio_path
-    
-    # Apply combined loudness normalization with true-peak limiting
-    mastered = audio_path.with_stem(audio_path.stem + "_mastered")
-    gain = target_lufs - current_lufs
-    
-    # loudnorm filter: I=target LUFS, TP=target TP dBTP, then alimiter for safety
-    run(base("-i", str(audio_path), "-af", 
-             f"loudnorm=I={target_lufs}:TP={target_tp}:LRA=11:print_format=json,"
-             f"alimiter=limit=0.95:attack=2:release=50:level=0",
-             *AUDIO, "-t", f"{duration_seconds:.3f}", str(mastered)))
-    
-    # Verify mastering succeeded
-    verified = loudness(mastered)
-    verified_lufs = float(verified.get("output_i", verified.get("input_i", 0)))
-    verified_tp = float(verified.get("output_tp", verified.get("input_tp", 0)))
-    
-    if verified_tp >= -1.0:
-        # Mastering didn't achieve -1.0 DTP gate. Apply additional strict limiting.
-        corrected = mastered.with_stem(mastered.stem + "_corrected")
-        additional_gain = -1.1 - verified_tp  # Aim for -1.1 to stay safe
-        run(base("-i", str(mastered), "-af", 
-                 f"volume={additional_gain:.4f}dB,alimiter=limit=0.90:attack=1:release=25:level=0",
-                 *AUDIO, "-t", f"{duration_seconds:.3f}", str(corrected)))
-        
-        final_check = loudness(corrected)
-        final_tp = float(final_check.get("output_tp", final_check.get("input_tp", 0)))
-        
-        if final_tp >= -1.0:
-            raise CinematicError(
-                f"Audio mastering failed: true peak {final_tp:.2f} dBTP still >= -1.0 after correction"
-            )
-        
-        mastered.unlink(missing_ok=True)
-        corrected.rename(mastered)
-    
-    # Replace original with mastered version
-    audio_path.unlink()
-    mastered.rename(audio_path)
-    return audio_path
+    dest = dest or audio_path
+    current = measure_audio(audio_path)
+    if (abs(current.audio_loudness_lufs - target_lufs) <= .5
+            and current.audio_true_peak_dbtp < target_tp):
+        if dest != audio_path:
+            shutil.copyfile(audio_path, dest)
+        return dest
+
+    gain = target_lufs - current.audio_loudness_lufs
+    ceiling = target_tp - 1.0
+    with TemporaryDirectory(dir=dest.parent) as folder:
+        candidate = Path(folder) / "mix.wav"
+        for _ in range(4):
+            # Limit between samples, then check the actual downsampled waveform.
+            limit = 10 ** (ceiling / 20)
+            run(base("-i", str(audio_path), "-af",
+                     f"volume={gain:.4f}dB,aresample=192000,"
+                     f"alimiter=limit={limit:.6f}:attack=2:release=50:level=0,aresample=48000",
+                     *AUDIO, "-t", f"{duration_seconds:.3f}", str(candidate)))
+            measured = measure_audio(candidate)
+            error = target_lufs - measured.audio_loudness_lufs
+            if abs(error) <= .5 and measured.audio_true_peak_dbtp < target_tp:
+                candidate.replace(dest)
+                return dest
+            gain += error
+            if measured.audio_true_peak_dbtp >= target_tp:
+                ceiling -= measured.audio_true_peak_dbtp - target_tp + .25
+    raise CinematicError(f"Audio mastering failed after four passes ({measured})")
+
+
+def encode_soundtrack(mix: Path, seconds: float) -> tuple[Path, list[AudioLevels]]:
+    """Audition the actual AAC once for all canvases. Retry from PCM on encoder overshoot."""
+    dest = mix.with_suffix(".m4a")
+    measurements: list[AudioLevels] = []
+    with TemporaryDirectory(dir=mix.parent) as folder:
+        candidate = Path(folder) / dest.name
+        source = mix
+        for attempt in range(2):
+            run(base("-i", str(source), "-t", f"{seconds:.3f}", "-c:a", "aac", "-b:a", "256k", str(candidate)))
+            levels = measure_audio(candidate)
+            measurements.append(levels)
+            if not levels.failures():
+                candidate.replace(dest)
+                return dest, measurements
+            if attempt == 0:
+                # Compensate for the measured encoder shift without re-encoding lossy audio.
+                pcm = measure_audio(mix)
+                shift = levels.audio_loudness_lufs - pcm.audio_loudness_lufs
+                overshoot = max(0.0, levels.audio_true_peak_dbtp + 1.5)
+                source = _master_audio_for_encoding(
+                    mix, seconds, target_lufs=-14.0 - shift,
+                    target_tp=min(-2.0, pcm.audio_true_peak_dbtp - overshoot),
+                    dest=Path(folder) / "corrected.wav",
+                )
+    raise CinematicError("Encoded soundtrack failed verification: " + ", ".join(levels.failures()))
 
 
 def _section_expr(plan: SoundPlan, gains: dict[str, str]) -> str:
@@ -510,8 +518,8 @@ def _section_expr(plan: SoundPlan, gains: dict[str, str]) -> str:
     return expr
 
 
-def _place(item: dict, at: float, gain_db: float, inputs: list[str], filters: list[str],
-           name: str, index: int, labels: list[str]) -> dict:
+def _place(item: dict[str, Any], at: float, gain_db: float, inputs: list[str], filters: list[str],
+           name: str, index: int, labels: list[str]) -> dict[str, Any]:
     inputs += ["-i", str(item["path"])]
     filters.append(
         f"[{index}:a]aresample=48000,aformat=channel_layouts=stereo,volume={gain_db:.1f}dB,"
@@ -521,7 +529,8 @@ def _place(item: dict, at: float, gain_db: float, inputs: list[str], filters: li
     return {"layer": name, "at_sec": round(at, 3), "license": item.get("license")}
 
 
-def _centered(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int, y: int, fill) -> None:
+def _centered(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, width: int, y: int,
+              fill: tuple[int, int, int, int]) -> None:
     box = draw.textbbox((0, 0), text, font=font)
     x = (width - (box[2] - box[0])) // 2
     draw.text((x, y), text, font=font, fill=fill)
@@ -535,16 +544,16 @@ def _hsl(hue: int, saturation: float, lightness: float) -> tuple[int, int, int]:
     region = (
         (c, x, 0), (x, c, 0), (0, c, x), (0, x, c), (x, 0, c), (c, 0, x),
     )[int(hue // 60) % 6]
-    return tuple(int(round((channel + m) * 255)) for channel in region)
+    red, green, blue = (round((channel + m) * 255) for channel in region)
+    return red, green, blue
 
 
-def write_json(path: Path, value) -> None:
+def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def glass_study(path, seed, shot, total, concept):
+def glass_study(path: Path, seed: int, shot: ShotPlan, total: int, concept: int) -> None:
     """Offline geometric proxy for the changing silhouette of a blown vessel. No people."""
-    import math
     import subprocess
 
     w, h = 768, 432
@@ -553,6 +562,8 @@ def glass_study(path, seed, shot, total, concept):
     with subprocess.Popen(base("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "24",
                                "-i", "-", "-an", *ENCODE, "-preset", "ultrafast", "-crf", "15", str(path)),
                           stdin=subprocess.PIPE) as proc:
+        if proc.stdin is None:
+            raise CinematicError("missing encoder input")
         for frame in range(count):
             t = max(0, min(1, (frame - 12) / (count - 25)))
             phase = (shot.index - 1 + t) / total
@@ -560,6 +571,7 @@ def glass_study(path, seed, shot, total, concept):
             dawn = min(1, max(0, (phase - .5) * 2))
             im = Image.new("RGB", (w, h))
             d = ImageDraw.Draw(im)
+            y: float
             for y in range(h):
                 light = y / h
                 d.line((0, y, w, y), (int(17+76*light+80*dawn), int(18+52*dawn+12*light), int(35+52*dawn)))
@@ -592,14 +604,15 @@ def glass_study(path, seed, shot, total, concept):
             lip=max(0, min(1,(phase-.62)*5))
             zoom = (1,1.14,1.34)[focus] if shot.index / total < .8 else 1
             height=(64+182*min(1,phase*1.6))*zoom
-            bottom=246+87*min(1,phase*1.8)
+            bottom=246.0+87*min(1,phase*1.8)
             if phase < .78:
                 bottom+=14*math.sin(t*math.tau)
             else:
                 bottom -= 28
             x=384+round(36*math.sin(phase*math.tau*total)*max(0,1-phase*1.3))
-            def radius(z):
-                return zoom*(12+inflate*82)*(max(.12,math.sin(.48+z*2.57))**.54*(1-neck*.68*z**3)+lip*.42*z**14)
+            def radius(z: float) -> float:
+                belly = math.pow(max(.12, math.sin(.48 + z * 2.57)), .54)
+                return zoom * (12 + inflate * 82) * (belly * (1 - neck * .68 * z**3) + lip * .42 * z**14)
             if phase < .72 and bottom > height:
                 d.rectangle((x-6,0,x+6,bottom-height+7),"#2a1f29")
                 d.rectangle((x+1,0,x+3,bottom-height+5),"#d59777")

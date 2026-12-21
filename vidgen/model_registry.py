@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
-import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
+
+import yaml
 
 logger = logging.getLogger("vidgen.model_registry")
 
@@ -31,9 +33,6 @@ class ModelCapability:
     context_window: int = 1_000_000
 
 
-from pathlib import Path
-import yaml
-
 CONFIG = yaml.safe_load((Path(__file__).parents[1] / "config/models.yaml").read_text())
 PLANNING = CONFIG["planning"]
 MODELS = {row["model_id"]: row for row in CONFIG["models"]}
@@ -46,12 +45,62 @@ for row in MODELS.values():
         ))
 
 
+def _current_probe(row: dict[str, Any], project: str, region: str) -> bool:
+    from datetime import datetime, timezone
+
+    evidence = row.get("probe") or {}
+    try:
+        expires = datetime.fromisoformat(str(evidence.get("expires", "")))
+        return (evidence.get("project") == project and evidence.get("region") == region
+                and evidence.get("successful") is True and expires > datetime.now(timezone.utc))
+    except (ValueError, TypeError):
+        return False
+
+
+def _voice_family(voice: str, language: str) -> str | None:
+    return next((name for name, row in MODELS.items() if "speech" in row["tasks"]
+                 and voice.startswith(f"{language}-{name}-") and voice != f"{language}-{name}-"), None)
+
+
+def audio_issue(task: Literal["speech", "audio_music"]) -> str | None:
+    """Do not substitute project-independent SDK evidence for the configured voice."""
+    from decimal import Decimal, InvalidOperation
+
+    from vidgen.config import settings
+
+    if task == "speech":
+        model = _voice_family(settings.TTS_VOICE, settings.TTS_LANGUAGE)
+        rate = settings.PROMO_TTS_USD_PER_CHAR
+        region = "global"
+    else:
+        model = settings.CINEMATIC_MUSIC_MODEL.strip()
+        rate = settings.CINEMATIC_LYRIA_USD
+        region = settings.GOOGLE_CLOUD_LOCATION
+    row = MODELS.get(model or "", {})
+    if (task not in row.get("tasks", []) or row.get("provider") != "google"
+            or row.get("status") != "active" or not row.get("license")):
+        return f"{task} model or license unverified"
+    try:
+        registered = Decimal(str(row.get("price_usd")))
+        configured = Decimal(rate)
+        if not (registered.is_finite() and configured.is_finite() and 0 < registered <= configured):
+            return f"{task} reservation rate insufficient"
+    except (InvalidOperation, TypeError):
+        return f"{task} pricing unverified"
+    if not _current_probe(row, settings.GOOGLE_CLOUD_PROJECT, region):
+        return f"{task} lacks current project evidence"
+    if task == "speech":
+        voices = row["probe"].get("voices")
+        if not isinstance(voices, list) or settings.TTS_VOICE not in voices:
+            return "speech lacks evidence for the selected voice"
+    return None
+
+
 def live_checks(voiceover: bool = False) -> list[str]:
     """Non-spending preflight. A configured price or SDK field alone is insufficient."""
     from vidgen.config import settings
     from google.genai import types
     from decimal import Decimal
-    from datetime import datetime, timezone
     issues = []
     if not settings.GCS_BUCKET or not settings.GOOGLE_CLOUD_PROJECT:
         issues.append("missing project or bucket")
@@ -62,9 +111,8 @@ def live_checks(voiceover: bool = False) -> list[str]:
     required = {"reasoning":settings.PROMO_GEMINI_MODEL, "evaluation":settings.PROMO_GEMINI_MODEL,
                 "image_generation":settings.CINEMATIC_IMAGE_MODEL or settings.PROMO_IMAGE_MODEL,
                 "video_generation":settings.PROMO_VEO_MODEL}
-    if voiceover:
-        # Cloud TTS voice names differ from registry IDs; gate the Chirp3-HD family entry.
-        required["speech"] = "Chirp3-HD"
+    if voiceover and (issue := audio_issue("speech")):
+        issues.append(issue)
     for task, model in required.items():
         row = MODELS.get(model, {})
         if task not in row.get("tasks", []) or row.get("provider") != "google":
@@ -74,10 +122,7 @@ def live_checks(voiceover: bool = False) -> list[str]:
         if row["status"] != "active" or not rate.is_finite() or rate <= 0:
             issues.append(f"{task} access or pricing unverified")
         region = settings.GOOGLE_CLOUD_LOCATION if task == "video_generation" else settings.PROMO_GEMINI_LOCATION
-        evidence = row.get("probe", {})
-        if (evidence.get("project") != settings.GOOGLE_CLOUD_PROJECT or evidence.get("region") != region
-                or not evidence.get("successful") or not evidence.get("expires")
-                or datetime.fromisoformat(str(evidence["expires"])) <= datetime.now(timezone.utc)):
+        if not _current_probe(row, settings.GOOGLE_CLOUD_PROJECT, region):
             issues.append(f"{task} lacks current project evidence")
     if not CONFIG.get("infrastructure_max_usd"):
         issues.append("storage and delivery exposure unknown")
@@ -111,21 +156,30 @@ def record_access_probe(*, write: bool = False) -> dict[str, Any]:
             if name:
                 names.append(name)
         report["listed"][region] = sorted(set(names))
+    available_voices: list[str] | None = None
     for model_id, row in MODELS.items():
         if row.get("provider") != "google":
             continue
-        region = settings.GOOGLE_CLOUD_LOCATION if "video_generation" in row.get("tasks", []) else settings.PROMO_GEMINI_LOCATION
-        listed = report["listed"].get(region, [])
-        present = model_id in listed or any(model_id in name for name in listed)
-        if row.get("tasks") == ["speech"]:
-            present = True  # Cloud TTS is a separate SDK; listing is documentation-backed.
-        if not present:
-            continue
+        speech = "speech" in row["tasks"]
+        regional = bool({"video_generation", "audio_music"}.intersection(row["tasks"]))
+        region = settings.GOOGLE_CLOUD_LOCATION if regional else settings.PROMO_GEMINI_LOCATION
+        voices: list[str] = []
+        if speech:
+            from google.cloud import texttospeech
+
+            region = "global"
+            if available_voices is None:
+                result = texttospeech.TextToSpeechClient().list_voices(
+                    language_code=settings.TTS_LANGUAGE, retry=None, timeout=30,
+                )
+                available_voices = sorted(v.name for v in result.voices)
+            voices = [v for v in available_voices if _voice_family(v, settings.TTS_LANGUAGE) == model_id]
         row["probe"] = {
             "project": settings.GOOGLE_CLOUD_PROJECT,
             "region": region,
-            "successful": True,
-            "method": "models.list" if row.get("tasks") != ["speech"] else "documentation_sdk_contract",
+            "successful": bool(voices) if speech else model_id in report["listed"][region],
+            "method": "voices.list" if speech else "models.list",
+            **({"voices": voices} if speech else {}),
             "spend": "none",
             "expires": expires,
         }

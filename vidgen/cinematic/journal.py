@@ -107,9 +107,16 @@ class Journal:
         state = self.load() or {}
         rows = state.get("takes") or []
         attempts = [a for r in rows for a in r.get("attempts", [])]
+        prefix = f"audio/{report['production_id']}/"
+        report["audio_operations"] = [
+            {key: event[key] for key in ("provider", "operation", "model", "status", "attempt_id",
+                                         "reserved_usd", "operation_id", "sha256", "error") if key in event}
+            for event in state.get("budget_events", []) if event["operation"].startswith(prefix)
+        ]
         report.update(budget_usd=state.get("budget_usd"), estimate=state.get("estimate"),
                       reserved_usd=sum(r["reserved_usd"] for r in state.get("budget_events",[])),
-                      direction=state.get("direction"), artifacts=state.get("delivery",{}),
+                      direction=state.get("direction"),
+                      artifacts=state.get("delivery", {}) if status in ("REVIEW_DRAFT", "ACCEPTED") else {},
                       attempts_per_shot={str(r["index"]):len(r.get("attempts",[])) for r in rows},
                       rejected_attempts=sum(not a["eligible"] for a in attempts),
                       eligible_fraction=sum(a["eligible"] for a in attempts)/len(attempts) if attempts else None,

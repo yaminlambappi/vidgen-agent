@@ -2,37 +2,34 @@
 
 **One application. Exceptional cinema.**
 
-VidGen generates original, high-quality cinematic videos from any natural-language prompt using Google Cloud AI services exclusively.
-
-## Cinematic Quality Benchmark
-
-The artistic benchmark is the cinematic language of Christopher Nolan's theatrical trailers:
-- Grounded realism and physical authenticity
-- Large-format cinematic composition
-- Monumental environmental scale contrasted with intimate emotion
-- Sophisticated visual storytelling and motivated camera movement  
-- Naturalistic and dramatic lighting with spatial continuity
-- Intelligent cross-cutting and escalating tension
-- Purposeful silence and dynamic sound architecture
-- Memorable visual imagery and emotional payoff
-
-Applied dynamically and appropriately to any subject without copying existing films.
+VidGen plans films from natural-language briefs and can run the production pipeline offline using simulated footage, local audio and FFmpeg. Live production uses Google Cloud services and requires separate authorization.
 
 ## Usage
 
+Start with a fresh output directory for each example.
+
 ```bash
-# Simple story-only mode
-python -m vidgen "Create a cinematic video about..."
+# Write a plan and cost estimate without generating footage
+python -m vidgen "A potter shapes a cup at dawn." --duration 15 --plan-only --out out/clay-plan
 
-# With options
-python -m vidgen --story "Any creative prompt" \
-  --duration 30 \
-  --budget-usd 25 \
-  --out out/my_film
+# Exercise the full edit, narration, mix and delivery checks offline
+python -m vidgen "A potter shapes a cup at dawn." --duration 15 --simulation \
+  --voiceover --stems --burn-captions --square --out out/clay-draft
 
-# Simulation mode (no paid generation)
-python -m vidgen "Test prompt" --simulation
+# Inspect the saved production or resume from its journal
+python -m vidgen --inspect --out out/clay-draft
+python -m vidgen --resume --simulation --out out/clay-draft
 ```
+
+The default mode is simulation. Most simulation briefs produce moving calibration bars. A simulation can reach `REVIEW_DRAFT`. Only a live production can reach `ACCEPTED`. Use a separate directory for any explicitly authorized live run.
+
+Check `production_report.json` for status, attempts and spending. `quality_report.json` records decoded AAC checks and the levels measured in each export. The delivery targets are −14 ± 1 LUFS and true peak below −1 dBTP. A verified `finish/mix.m4a` and requested WAV stems are checkpointed before picture assembly. See [soundtrack verification and recovery](docs/decisions/002-soundtrack.md).
+
+Live narration requires current project evidence for the exact configured voice and a sufficient registered rate. Optional music uses the bundled CC0 library when no eligible score model is configured. VidGen saves provider responses separately in `audio/` and verifies the PCM WAVs before mixing. On a blocked resume, check `audio_operations` in the production report. Preserve the allowance and source files if a submission is uncertain. See [speech and score recovery](docs/decisions/003-audio-sources.md).
+
+## Cinematic quality benchmark
+
+Adapt the visual language to the subject and the audience. For theatrical trailers, the original benchmark emphasizes grounded realism, large-format composition, environmental scale, intimate emotion, motivated camera movement, spatial continuity, cross-cutting, dynamic sound and a clear emotional payoff. Evaluate those choices on the actual film.
 
 ## Architecture
 
@@ -61,13 +58,14 @@ NO archived legacy code.
 
 ## Requirements
 
-- Python 3.10+
-- Google Cloud Project with Vertex AI enabled
-- FFmpeg for media processing
+- Python 3.11+
+- FFmpeg and ffprobe, with libass support for burned captions
+- eSpeak or eSpeak NG for offline narration
+- Google Cloud project, storage, configured model access and spending authorization for live mode only
 
 ## Configuration
 
-Create `.env`:
+Offline simulations need no cloud credentials. For live configuration, start with these settings in `.env`. They do not authorize spending.
 
 ```bash
 GOOGLE_CLOUD_PROJECT=your-project-id
@@ -84,7 +82,7 @@ pip install -r requirements.txt
 pytest
 
 # Generate a film
-python -m vidgen "Your creative prompt" --simulation
+python -m vidgen "Your creative prompt" --simulation --out out/example
 ```
 
 ## Constitutional Requirements

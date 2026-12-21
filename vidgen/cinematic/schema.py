@@ -7,7 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from vidgen.config import settings, PLANNING
+from vidgen.config import settings
+from vidgen.model_registry import PLANNING
 
 VEO_CLIP_SECONDS = PLANNING["seconds"]
 MIN_WINDOW = 1.5
@@ -157,7 +158,7 @@ def validate_duration(duration: int) -> int:
     return duration
 
 
-def validate_request(data: dict) -> CinematicRequest:
+def validate_request(data: dict[str, Any]) -> CinematicRequest:
     try:
         request = CinematicRequest.model_validate(data)
     except Exception as exc:
@@ -343,7 +344,7 @@ def concept_prompt(request: CinematicRequest) -> str:
     })
 
 
-def accept_model_concepts(payload: dict, request: CinematicRequest) -> list[Concept]:
+def accept_model_concepts(payload: dict[str, Any], request: CinematicRequest) -> list[Concept]:
     rows = payload.get("concepts") if isinstance(payload, dict) else None
     if not isinstance(rows, list) or len(rows) != 5:
         raise CinematicError("concept model must return exactly 5 concepts")
@@ -393,7 +394,7 @@ def color_script_for(tone: str) -> str:
     return "A restrained palette, one accent motivated by a practical source, shadows left dark."
 
 
-def allocate_shots(duration: int, bpm: float, pace: float = 3.2) -> list[dict]:
+def allocate_shots(duration: int, bpm: float, pace: float = 3.2) -> list[dict[str, Any]]:
     """Shot lengths between 1.5s and 4.0s that sum to the film. Boundaries prefer the beat, then the drop."""
     total = int(duration) * 1000
     lo, hi = 1500, 4000
@@ -652,7 +653,11 @@ def seed_for(base_seed: int, shot: int, take: int) -> int:
     return (int(base_seed) + shot * 1009 + take * 9176) % 2_000_000_000 or 1
 
 
-def plan_cost(n_shots: int, *, lyria: bool = True) -> dict:
+def plan_cost(n_shots: int, *, lyria: bool = True, speech_chars: int = 0) -> dict[str, Any]:
+    from decimal import Decimal, ROUND_CEILING
+
+    from vidgen.model_registry import CONFIG
+
     if n_shots < 1:
         raise CinematicError("a film needs at least one shot")
     takes = HERO_TAKES + TAKES_PER_SHOT * (n_shots - 1)
@@ -666,8 +671,13 @@ def plan_cost(n_shots: int, *, lyria: bool = True) -> dict:
     veo_cost = veo_seconds * rate
     image_cost = image_calls * image_usd
     gemini_cost = gemini_calls * gemini_usd
-    total = veo_cost + image_cost + gemini_cost + lyria_usd
-    reserve = total / 3
+    speech = Decimal(str(settings.PROMO_TTS_USD_PER_CHAR)) * speech_chars if speech_chars else Decimal(0)
+    infrastructure = Decimal(str(CONFIG.get("infrastructure_max_usd") or 0))
+    if not speech.is_finite() or speech < 0 or not infrastructure.is_finite() or infrastructure < 0:
+        raise CinematicError("invalid speech or infrastructure estimate")
+    total = sum((Decimal(str(x)) for x in (veo_cost, image_cost, gemini_cost, lyria_usd)), speech)
+    reserve = total / Decimal(3)
+    ceiling = (total + reserve + infrastructure).quantize(Decimal(".01"), rounding=ROUND_CEILING)
     return {
         "shots": n_shots,
         "keyframe_candidates_per_shot": CANDIDATES_PER_SHOT,
@@ -680,18 +690,21 @@ def plan_cost(n_shots: int, *, lyria: bool = True) -> dict:
         "planned_image_usd": round(image_cost, 2),
         "planned_gemini_usd": round(gemini_cost, 2),
         "planned_lyria_usd": round(lyria_usd, 2),
-        "repair_reserve_usd": round(reserve, 2),
-        "worst_case_usd": round(total + reserve, 2),
+        "speech_characters": speech_chars,
+        "planned_speech_usd": float(speech),
+        "infrastructure_reserve_usd": float(infrastructure) if infrastructure else None,
+        "repair_reserve_usd": float(reserve.quantize(Decimal(".01"))),
+        "worst_case_usd": float(ceiling),
         "image_calls": image_calls,
         "gemini_calls": gemini_calls,
         "note": (
-            "Planning estimate includes candidate reviews and 25% repair allocation. Excludes unverified infrastructure and speech. "
-            "It is not an invoice. A call that would pass the cap is refused."
+            "Includes configured generation rates, a 25% repair allocation for generation and the configured "
+            "infrastructure reserve when available. Unverified costs block live work. Actual billing may differ."
         ),
     }
 
 
-def fits_budget(estimate: dict, limit: float) -> bool:
+def fits_budget(estimate: dict[str, Any], limit: float) -> bool:
     return float(estimate["worst_case_usd"]) <= float(limit) + 1e-9
 
 
@@ -739,7 +752,7 @@ def treatment_markdown(treatment: Treatment, concept: Concept) -> str:
     return "\n".join(lines)
 
 
-def concepts_markdown(concepts: list[Concept], estimate: dict, limit: float) -> str:
+def concepts_markdown(concepts: list[Concept], estimate: dict[str, Any], limit: float) -> str:
     lines = [
         "# Concepts",
         "",

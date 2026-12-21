@@ -1,3 +1,5 @@
+> Historical implementation note. The full regression run on 2026-12-21 reproduced both failures after this patch. See [ADR 002](../docs/decisions/002-soundtrack.md) and [the current results](STATE.md) for the verified replacement.
+
 # Audio Mastering Fix: True-Peak Compliance Resolution
 
 **Date**: 2024-12-20  

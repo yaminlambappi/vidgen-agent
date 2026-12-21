@@ -1,16 +1,27 @@
 """Paid calls for cinematic mode. Simulation never imports this module's clients."""
 from __future__ import annotations
 
-import time
+import base64
+import binascii
+import json
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from vidgen.config import settings
 from vidgen.utils.retry import call_with_retry
 
-from .schema import NEGATIVE, VEO_CLIP_SECONDS
+from .audio_sources import AudioResponse
+from .budget import Budget
+from .schema import NEGATIVE, VEO_CLIP_SECONDS, CinematicError
+
+if TYPE_CHECKING:
+    from google.genai import Client
+
+    from vidgen.providers.storage import CloudStorageProvider
+    from vidgen.providers.video import VeoVideoGenerator
 
 
-def client(location: str):
+def client(location: str) -> Client:
     from google import genai
     from google.genai import types
 
@@ -20,10 +31,8 @@ def client(location: str):
     )
 
 
-def gemini_json(gemini, budget, prompt: str, operation: str) -> dict:
+def gemini_json(gemini: Client, budget: Budget, prompt: str, operation: str) -> dict[str, Any]:
     from google.genai import types
-
-    from json import loads as extract_json
 
     response = call_with_retry(
         lambda: gemini.models.generate_content(
@@ -41,10 +50,13 @@ def gemini_json(gemini, budget, prompt: str, operation: str) -> dict:
     budget.checkpoint(operation,status="completed",model=settings.PROMO_GEMINI_MODEL,
                       prompt_version="concepts-v1.txt",
                       tokens=getattr(getattr(response,"usage_metadata",None),"total_token_count",None))
-    return extract_json(response.text or "")
+    payload = json.loads(response.text or "")
+    if not isinstance(payload, dict):
+        raise CinematicError("expected a JSON object")
+    return payload
 
 
-def list_model_names(gemini) -> list[str]:
+def list_model_names(gemini: Client) -> list[str]:
     names = []
     for model in gemini.models.list():
         name = (getattr(model, "name", "") or "").split("/")[-1]
@@ -87,7 +99,7 @@ def choose_upscale_model(names: list[str]) -> str | None:
     return found[0] if found else None
 
 
-def _image_bytes(response) -> tuple[bytes | None, str]:
+def _image_bytes(response: Any) -> tuple[bytes | None, str]:
     """Pull the first real image out of a Gemini response, plus any text the model sent instead."""
     notes: list[str] = []
     images: list[tuple[bool, bytes]] = []
@@ -117,7 +129,8 @@ def _image_bytes(response) -> tuple[bytes | None, str]:
     return None, " ".join(notes)[:240] or "image model returned no image"
 
 
-def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, operation: str, attempt: int = 1) -> None:
+def generate_keyframe(gemini: Client, budget: Budget, model: str, prompt: str, dest: Path,
+                      operation: str, attempt: int = 1) -> None:
     from google.genai import types
 
     from vidgen.utils.retry import RateLimitExhausted, classify_error
@@ -126,19 +139,19 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
     provider = "imagen" if model.startswith("imagen-") else "gemini_image"
     budget.reserve(provider, operation)
 
-    def _once():
+    def _once() -> types.GenerateImagesResponse | types.GenerateContentResponse:
         if model.startswith("imagen-"):
-            return gemini.models.generate_images(
+            generated: types.GenerateImagesResponse = gemini.models.generate_images(
                 model=model, prompt=prompt,
                 config=types.GenerateImagesConfig(number_of_images=1, aspect_ratio="16:9", output_mime_type="image/jpeg"),
             )
-        image_config = {"aspect_ratio": "16:9", "image_size": "1K"}
-        config = dict(
+            return generated
+        config = types.GenerateContentConfig(
             response_modalities=["TEXT", "IMAGE"],
             max_output_tokens=4096,
-            image_config=types.ImageConfig(**image_config),
+            image_config=types.ImageConfig(aspect_ratio="16:9", image_size="1K"),
         )
-        return gemini.models.generate_content(model=model, contents=prompt, config=types.GenerateContentConfig(**config))
+        return gemini.models.generate_content(model=model, contents=prompt, config=config)
 
     try:
         response = _once()
@@ -160,7 +173,8 @@ def generate_keyframe(gemini, budget, model: str, prompt: str, dest: Path, opera
     raise RateLimitExhausted(provider, model, operation, attempt, note)
 
 
-def render_veo_take(veo, storage, budget, *, prompt: str, dest: Path, remote: str, shot_id: str,
+def render_veo_take(veo: VeoVideoGenerator, storage: CloudStorageProvider, budget: Budget, *,
+                    prompt: str, dest: Path, remote: str, shot_id: str,
                     seed: int, first: str | None, last: str | None, extend: str | None) -> str:
     result = veo.generate_shot(
         prompt=prompt, output_uri=remote, duration=VEO_CLIP_SECONDS, shot_id=shot_id,
@@ -179,41 +193,61 @@ def render_veo_take(veo, storage, budget, *, prompt: str, dest: Path, remote: st
     return result.artifact_uri
 
 
-def generate_score(gemini, budget, model: str, prompt: str, dest: Path) -> None:
-    """Ask a Lyria model for original music. Raises if the response has no audio bytes."""
-    import base64
+def generate_voice(voice: str, language: str, line: str) -> AudioResponse:
+    """Single synchronous submission. The caller owns reservation and recovery."""
+    from google.cloud import texttospeech
 
-    def _call():
-        return gemini.interactions.create(model=model, input=prompt, response_modalities=["audio"])
-
-    interaction = call_with_retry(
-        _call, "lyria", model, "score", max_attempts=1,
-        before_attempt=lambda: budget.reserve("lyria", "score", 1),
+    response = texttospeech.TextToSpeechClient().synthesize_speech(
+        input=texttospeech.SynthesisInput(text=line),
+        voice=texttospeech.VoiceSelectionParams(language_code=language, name=voice),
+        audio_config=texttospeech.AudioConfig(
+            audio_encoding=texttospeech.AudioEncoding.LINEAR16, sample_rate_hertz=48000,
+        ),
+        retry=None,
+        timeout=120,
     )
-    audio = _audio_bytes(interaction, base64)
-    if not audio:
-        raise RuntimeError("music model returned no audio bytes")
-    dest.write_bytes(audio)
+    return AudioResponse(content=response.audio_content)
 
 
-def _audio_bytes(interaction, base64) -> bytes | None:
-    payload = interaction.model_dump(mode="json") if hasattr(interaction, "model_dump") else {}
-    return _walk(payload, base64)
+def generate_score(model: str, region: str, prompt: str) -> AudioResponse:
+    """Return the original provider bytes and receipt ID without implicit resubmission."""
+    with client(region) as connection:
+        interactions = connection.interactions
+        # In google-genai 2.20 the interactions transport maps attempts=1 to
+        # one retry in addition to the initial POST. Disable that retry explicitly.
+        interactions.sdk_configuration.retry_config = None
+        interaction = interactions.create(
+            model=model, input=prompt, stream=False,
+            response_format=[{"type": "audio", "mime_type": "audio/wav", "delivery": "inline"}],
+        )
+        if not hasattr(interaction, "model_dump"):
+            raise RuntimeError("expected a synchronous score response")
+        payload = interaction.model_dump(mode="json")
+    if payload.get("status") != "completed":
+        return AudioResponse(content=b"", operation_id=payload.get("id"), confirmed=False)
+    outputs = payload.get("outputs") or [
+        step for step in payload.get("steps") or [] if step.get("type") == "model_output"
+    ]
+    try:
+        audio = _audio_bytes(outputs)
+    except binascii.Error:
+        audio = None
+    return AudioResponse(content=audio or b"", operation_id=payload.get("id"))
 
 
-def _walk(node, base64) -> bytes | None:
+def _audio_bytes(node: Any) -> bytes | None:
     if isinstance(node, dict):
         mime = str(node.get("mime_type") or node.get("mimeType") or "")
         data = node.get("data")
         if isinstance(data, str) and mime.startswith("audio"):
-            return base64.b64decode(data)
+            return base64.b64decode(data, validate=True)
         for value in node.values():
-            found = _walk(value, base64)
+            found = _audio_bytes(value)
             if found:
                 return found
     elif isinstance(node, list):
         for value in node:
-            found = _walk(value, base64)
+            found = _audio_bytes(value)
             if found:
                 return found
     return None

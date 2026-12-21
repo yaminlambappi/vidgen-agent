@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import json
-import uuid
-from .journal import Journal, fingerprint
-from .intelligence.experience import local_ledger, Outcome
-from .direction import direct, compile_shots
 import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from vidgen.config import settings
-from .budget import Budget, BudgetExhausted
-from vidgen.utils.retry import RateLimitExhausted
 from vidgen.utils.evidence import digest, export_evidence, write_json
+from vidgen.utils.retry import RateLimitExhausted
 
 from . import board, media
+from .audio_sources import AudioIntent, acquire_audio, reconcile_audio
+from .budget import Budget, BudgetExhausted
+from .direction import compile_shots, direct
+from .intelligence.experience import Outcome, local_ledger
+from .journal import Data, Journal, fingerprint
 from .schema import (
     CANDIDATES_PER_SHOT,
     CinematicError,
@@ -27,6 +30,7 @@ from .schema import (
     build_treatment,
     concept_prompt,
     concepts_markdown,
+    first_sentence,
     fits_budget,
     generation_mode,
     image_prompt,
@@ -41,8 +45,24 @@ from .schema import (
 )
 
 
-def generate(request: CinematicRequest | dict, out: Path, *, simulation: bool = False,
-             live: bool = False, plan_only: bool = False, **options) -> dict:
+SCORE_PROMPT = Path(__file__).parent / "prompts/score-v1.txt"
+SPEECH_VERSION = "speech-v1"
+
+
+def _narration(request: CinematicRequest) -> str:
+    line = first_sentence(request.story) + "."
+    if len(line.split()) > max(3, int(request.duration * 2)):
+        raise CinematicError("narration exceeds the available speech window")
+    return line
+
+
+def _estimate(request: CinematicRequest, shots: int) -> Data:
+    length = len(_narration(request)) if request.voiceover else 0
+    return plan_cost(shots, lyria=bool(settings.CINEMATIC_MUSIC_MODEL.strip()), speech_chars=length)
+
+
+def generate(request: CinematicRequest | Data, out: Path, *, simulation: bool = False,
+             live: bool = False, plan_only: bool = False, **options: Any) -> Data:
     out = Path(out)
     journal = Journal(out)
     if live and (simulation or plan_only):
@@ -53,7 +73,7 @@ def generate(request: CinematicRequest | dict, out: Path, *, simulation: bool = 
             request = validate_request(request.model_dump() if isinstance(request, CinematicRequest) else request)
             if live:
                 direction = direct(request)
-                estimate = plan_cost(len(allocate_shots(request.duration,bpm_for(request.tone),direction.pace)))
+                estimate = _estimate(request, len(allocate_shots(request.duration, bpm_for(request.tone), direction.pace)))
                 write_json(out/"proposal.json",dict(direction=direction.model_dump(),estimate=estimate,
                                                     authorized=False,requested_budget=job_budget(request.budget_usd)))
             if live and not settings.is_production:
@@ -90,7 +110,7 @@ def _archive(out: Path, *folders: str) -> None:
 
 
 def _produce(
-    request: CinematicRequest | dict,
+    request: CinematicRequest | Data,
     out: Path,
     *,
     simulation: bool = False,
@@ -98,9 +118,9 @@ def _produce(
     plan_only: bool = False,
     stop_after: str | None = None,
     concept: int | None = None,
-    keyframes: dict | None = None,
-    takes: dict | None = None,
-) -> dict:
+    keyframes: dict[int, int] | None = None,
+    takes: dict[int, int] | None = None,
+) -> Data:
     request = request if isinstance(request, CinematicRequest) else validate_request(request)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -123,6 +143,8 @@ def _produce(
     state["mode"] = mode
     state["autonomous"] = autonomous
     choices = state.setdefault("selections", {})
+    if real:
+        state["estimate"] = _estimate(request, state["estimate"]["shots"])
     if real and not fits_budget(state["estimate"], limit):
         raise CinematicError("planned production exceeds the owner cap before any paid call")
     if real and state["estimate"]["image_calls"] > settings.CINEMATIC_MAX_IMAGE_CALLS:
@@ -138,6 +160,10 @@ def _produce(
     if real:
         from vidgen.providers.storage import CloudStorageProvider
         budget.bind_owner(CloudStorageProvider())
+        if state.get("production_id"):
+            reconcile_audio(out, state, budget)
+            if state.get("soundtrack_intent"):
+                _soundtrack_key(state, request, real)
         infrastructure = f"infrastructure/{fingerprint([request.locked(), str(out.resolve())])}"
         if not budget.operation(infrastructure):
             budget.reserve("infrastructure",infrastructure)
@@ -212,34 +238,49 @@ def _produce(
                      "Pick one take per shot. The preselected radio is the highest motion rank, not an approval.")
     new_picks = _validate_picks(takes, state, "takes")
     if state.get("take_picks") and {int(k):v for k,v in state["take_picks"].items()} != new_picks:
-        _archive(out, "finish")
+        # Picture choices do not change the timed sound plan or its verified stems.
+        _archive(out)
         state.pop("delivery",None)
     state["take_picks"] = new_picks
     _check_picks(out, state["takes"], "takes", state["take_picks"], real)
     _save(out, state, budget)
     delivery = state.get("delivery") or {}
-    if not delivery or not all((out/name).resolve().is_relative_to(out.resolve()) and (out / name).is_file()
-                               and digest(out / name) == sha for name,sha in delivery.items()):
+    if delivery and "aac_checks" not in state["music"]:
+        if real:
+            raise CinematicError("legacy live mix needs reconciliation before re-rendering")
+        _archive(out, "finish")
+        state.pop("delivery")
+        state["notes"].append("Archived the legacy simulation for encoded audio verification.")
+        _save(out, state, budget, "audio_revision")
+        delivery = {}
+    if delivery and not _verified_files(out, delivery):
+        _archive(out)
+        state.pop("delivery")
+        _save(out, state, budget, "delivery_invalidated")
+        delivery = {}
+    if not delivery:
         _finish(out, state, real, budget)
+    files = {name: path for name, path in _files(out).items()
+             if not name.endswith((".mp4", ".srt", ".vtt")) or name in state["delivery"]}
     return {
         "status": "measurements_ready",
         "mode": "production" if real else "simulation",
         "budget_usd": limit,
         "paid_calls": real,
-        "files": _files(out),
+        "files": files,
         "quality_report": json.loads((out / "quality_report.json").read_text(encoding="utf-8")),
         "message": "Measurements are in quality_report.json and qa_report.md. They do not say whether the film works.",
     }
 
 
-def _eligible(item, real):
+def _eligible(item: Data, real: bool) -> bool:
     review = item.get("ai_evaluation") or {}
     if review.get("critical_defects") or review.get("approval_decision") is False:
         return False
     return not real or (review.get("approval_decision") is True and item.get("source") in ("veo", "generated") and "simulation" not in review.get("evaluator",""))
 
 
-def _auto_picks(rows, key, real):
+def _auto_picks(rows: list[Data], key: str, real: bool) -> dict[int, int]:
     picks = {}
     for row in rows:
         options = [item for item in row[key] if _eligible(item, real)]
@@ -249,7 +290,7 @@ def _auto_picks(rows, key, real):
     return picks
 
 
-def _check_picks(out, rows, key, picks, real):
+def _check_picks(out: Path, rows: list[Data], key: str, picks: dict[str | int, int], real: bool) -> None:
     for row in rows:
         number = row["index"]
         chosen = picks.get(str(number), picks.get(number))
@@ -284,7 +325,7 @@ def _budget(real: bool, limit: float, veo_takes: int) -> Budget:
     )
 
 
-def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
+def _load_state(out: Path, request: CinematicRequest, limit: float) -> Data:
     path = out / "job_state.json"
     locked = request.locked()
     record = Journal(out).load()
@@ -305,7 +346,7 @@ def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
         "direction": direction.model_dump(),
         "request": locked,
         "budget_usd": limit,
-        "estimate": plan_cost(count),
+        "estimate": _estimate(request, count),
         "concepts": None,
         "concepts_source": None,
         "selected_concept": None,
@@ -324,7 +365,7 @@ def _load_state(out: Path, request: CinematicRequest, limit: float) -> dict:
     }
 
 
-def _fill_concepts(state: dict, request: CinematicRequest, real: bool, budget: Budget) -> None:
+def _fill_concepts(state: Data, request: CinematicRequest, real: bool, budget: Budget) -> None:
     if real:
         state["research"] = _research(request, budget)
         from .providers import client
@@ -341,8 +382,8 @@ def _fill_concepts(state: dict, request: CinematicRequest, real: bool, budget: B
     _build_production_bible(state, request, budget=None, gemini=None)
 
 
-def _build_production_bible(state: dict, request: CinematicRequest,
-                              budget=None, gemini=None) -> None:
+def _build_production_bible(state: Data, request: CinematicRequest,
+                              budget: Budget | None = None, gemini: Any = None) -> None:
     """Build and store a production bible in the job state."""
     try:
         from .intelligence.pipeline_bridge import build_production_bible
@@ -368,7 +409,7 @@ def _build_production_bible(state: dict, request: CinematicRequest,
         state.setdefault("production_bible", None)
 
 
-def _plan_concepts(request, real: bool, budget, gemini, research: dict) -> list[Concept]:
+def _plan_concepts(request: CinematicRequest, real: bool, budget: Budget, gemini: Any, research: Data) -> list[Concept]:
     if not real:
         return offline_concepts(request)
     from .providers import gemini_json
@@ -390,7 +431,7 @@ def _plan_concepts(request, real: bool, budget, gemini, research: dict) -> list[
     raise CinematicError("no concept response")
 
 
-def _research(request: CinematicRequest, budget: Budget) -> dict:
+def _research(request: CinematicRequest, budget: Budget) -> Data:
     # TODO: Implement brand research when needed
     # Stub for now - ads.research was deleted with ads module
     return {
@@ -401,7 +442,7 @@ def _research(request: CinematicRequest, budget: Budget) -> dict:
     }
 
 
-def _write_concepts(out: Path, state: dict, limit: float, budget: Budget) -> None:
+def _write_concepts(out: Path, state: Data, limit: float, budget: Budget) -> None:
     hues = {
         "impossible_camera": 210, "match_cut": 32, "scale_shift": 155,
         "dream_transition": 278, "light_atmosphere": 40,
@@ -418,7 +459,7 @@ def _write_concepts(out: Path, state: dict, limit: float, budget: Budget) -> Non
     _save(out, state, budget)
 
 
-def _select_concept(out: Path, state: dict, concept: int) -> None:
+def _select_concept(out: Path, state: Data, concept: int) -> None:
     indexes = {item["index"] for item in state["concepts"]}
     if concept not in indexes:
         raise CinematicError(f"concept must be one of {sorted(indexes)}")
@@ -447,14 +488,14 @@ def _select_concept(out: Path, state: dict, concept: int) -> None:
         _archive(out, "keyframes", "takes", "finish")
 
 
-def _selected(state: dict) -> Concept:
+def _selected(state: Data) -> Concept:
     for concept in state["concepts"]:
         if concept["index"] == state["selected_concept"]:
             return Concept.model_validate(concept)
     raise CinematicError("selected concept is missing")
 
 
-def _ensure_treatment(state: dict, budget: Budget | None = None) -> Treatment:
+def _ensure_treatment(state: Data, budget: Budget | None = None) -> Treatment:
     if state.get("treatment"):
         return Treatment.model_validate(state["treatment"])
     request = CinematicRequest.model_validate(state["request"])
@@ -467,7 +508,7 @@ def _ensure_treatment(state: dict, budget: Budget | None = None) -> Treatment:
             from .providers import client
             treatment = build_intelligent_treatment(state, request, concept, budget=budget,
                 client=client(settings.PROMO_GEMINI_LOCATION) if budget else None)
-            if treatment is not None:
+            if isinstance(treatment, Treatment):
                 state["treatment"] = treatment.model_dump()
                 state.setdefault("notes", []).append("TreatmentWriter: used intelligence layer treatment")
                 return treatment
@@ -487,7 +528,8 @@ def _ensure_treatment(state: dict, budget: Budget | None = None) -> Treatment:
 
 _LAST_IMAGE_CALL_TIME = 0.0
 
-def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, operation: str, sleep_fn=time.sleep) -> None:
+def _paid_keyframe(gemini: Any, budget: Budget, model: str, prompt: str, dest: Path, operation: str,
+                   sleep_fn: Callable[[float], None] = time.sleep) -> None:
     """Retry a still through a Vertex 429. Existing files are left untouched by the caller."""
     from .providers import generate_keyframe
     global _LAST_IMAGE_CALL_TIME
@@ -521,7 +563,7 @@ def _paid_keyframe(gemini, budget: Budget, model: str, prompt: str, dest: Path, 
     raise CinematicError(f"{operation} stayed rate limited: {last}") from last
 
 
-def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> None:
+def _ensure_keyframes(out: Path, state: Data, real: bool, budget: Budget) -> None:
     from .intelligence.pipeline_bridge import evaluate_keyframe
     from .providers import client
     treatment = Treatment.model_validate(state["treatment"])
@@ -575,7 +617,7 @@ def _ensure_keyframes(out: Path, state: dict, real: bool, budget: Budget) -> Non
                     budget.checkpoint(operation,status="completed",sha256=digest(dest),model=model)
             else:
                 media.paint_still(dest,shot.index,index,(shot.focal_x,shot.focal_y))
-            item = dict(index=index,src=relative,sha256=digest(dest),strategy_hash=key,
+            item: Data = dict(index=index,src=relative,sha256=digest(dest),strategy_hash=key,
                         source="generated" if real else "simulation", **media.measure_still(dest))
             if real:
                 result = evaluate_keyframe(dest, shot.index, shot.action, bible,
@@ -613,7 +655,8 @@ def _read_take_provenance(take_path: Path) -> str | None:
         entry = json.loads(marker.read_text(encoding="utf-8"))
         if entry.get("sha256") != digest(take_path) or entry.get("file") != take_path.name:
             return None
-        return entry.get("source")
+        source = entry.get("source")
+        return source if isinstance(source, str) else None
     except (OSError, ValueError):
         return None
 
@@ -627,10 +670,11 @@ class NoAcceptedTake(CinematicError):
         super().__init__(f"shot {shot} has no accepted take after {attempts} attempts")
 
 
-def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
+def _ensure_takes(out: Path, state: Data, real: bool, budget: Budget) -> None:
+    from vidgen.utils.media import IntegrityError
+
     from .intelligence.review import inspect_video
     from .providers import client, render_veo_take
-    from vidgen.utils.media import IntegrityError
     treatment = Treatment.model_validate(state["treatment"])
     picks = {int(k): int(v) for k, v in state["keyframe_picks"].items()}
     (out / "takes").mkdir(parents=True, exist_ok=True)
@@ -724,6 +768,8 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
                            source=source, src=relative, reference_hashes=[digest(p) for p in refs],
                            model=settings.PROMO_VEO_MODEL if real else "local-simulation")
             if real:
+                if veo is None or storage is None:
+                    raise CinematicError("live video clients unavailable")
                 remote_uri = render_veo_take(
                     veo, storage, budget, prompt=prompt, dest=dest,
                     remote=f"gs://{settings.GCS_BUCKET}/cinematic/{state['production_id']}/{shot.index}-{index}/",
@@ -745,7 +791,7 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
             except (CinematicError, IntegrityError) as exc:
                 attempt.update(reason=str(exc), eligible=False)
             else:
-                item = dict(**attempt, mode=mode, remote_uri=remote_uri, motion_score=window["score"],
+                item: Data = dict(**attempt, mode=mode, remote_uri=remote_uri, motion_score=window["score"],
                             window_start=window["start"], window_end=window["end"],
                             source_duration=window["source_duration"], used_full_clip=False)
                 if real:
@@ -776,26 +822,78 @@ def _ensure_takes(out: Path, state: dict, real: bool, budget: Budget) -> None:
         previous_uri = takes[0]["remote_uri"]
 
 
-def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
-    treatment = Treatment.model_validate(state["treatment"])
-    request = CinematicRequest.model_validate(state["request"])
-    picks = {int(key): int(value) for key, value in state["take_picks"].items()}
+def _verified_files(root: Path, hashes: dict[str, str]) -> bool:
+    for name, expected in hashes.items():
+        path = (root / name).resolve()
+        if not path.is_relative_to(root.resolve()) or not path.is_file() or digest(path) != expected:
+            return False
+    return bool(hashes)
+
+
+def _soundtrack_key(state: Data, request: CinematicRequest, real: bool) -> str:
+    score = settings.CINEMATIC_MUSIC_MODEL.strip() if real else ""
+    key = fingerprint([state["production_id"], state["dependency_hash"], request.locked(), real,
+                       [settings.GOOGLE_CLOUD_PROJECT, settings.GOOGLE_CLOUD_LOCATION,
+                        score, SCORE_PROMPT.name, digest(SCORE_PROMPT)] if score else None,
+                       [settings.GOOGLE_CLOUD_PROJECT, settings.TTS_LANGUAGE, settings.TTS_VOICE,
+                        SPEECH_VERSION] if real and request.voiceover else None])
+    prior = state.get("soundtrack_intent")
+    if (real and prior and prior["dependency_hash"] == state["dependency_hash"]
+            and prior["key"] != key):
+        raise CinematicError("soundtrack settings changed, reconciliation required before new work")
+    return key
+
+
+def _soundtrack(out: Path, state: Data, real: bool, budget: Budget,
+                treatment: Treatment, request: CinematicRequest) -> Path:
     work = out / "finish"
-    work.mkdir(parents=True, exist_ok=True)
+    saved = state["music"]
+    if real:
+        reconcile_audio(out, state, budget)
+    key = _soundtrack_key(state, request, real)
+    if saved.get("mix_key") == key:
+        files = saved["mix_files"]
+        expected = {"mix.m4a", *saved["stems"]}
+        if set(files) == expected and _verified_files(work, files):
+            if request.voiceover:
+                media.captions(out, state["voice"]["line"], saved["voice_window"])
+            return work / "mix.m4a"
+        if real:
+            raise CinematicError("saved soundtrack missing or changed, reconcile before reuse")
+    Journal(out).active()
+    if real:
+        state["soundtrack_intent"] = {"key": key, "dependency_hash": state["dependency_hash"]}
+        _save(out, state, budget, "soundtrack_intent")
     score_path, music_note = _music(work, state, real, budget, treatment)
     voice_path = _voice(work, state, real, budget, request) if request.voiceover else None
     seconds = float(request.duration)
     mix, sound_log = media.build_soundtrack(treatment.sound_plan, request.tone + " " + state["direction"]["sound"],
         seconds, work, score_path, voice_path, stems=request.stems, cuts=media.whoosh_cuts(treatment))
-    
-    # Apply final audio mastering to ensure true-peak compliance before muxing
-    media._master_audio_for_encoding(mix, seconds)
-    
+    soundtrack, checks = media.encode_soundtrack(mix, seconds)
+    sound_log["aac_checks"] = [check.model_dump() for check in checks]
+    sound_log["mix_key"] = key
+    sound_log["mix_files"] = {name: digest(work / name) for name in [soundtrack.name, *sound_log["stems"]]}
     if voice_path:
         media.captions(out, state["voice"]["line"], sound_log["voice_window"])
     sound_log["whooshes_at_sec"] = media.whoosh_cuts(treatment)
     sound_log.update(music_note)
     state["music"] = sound_log
+    _save(out, state, budget, "soundtrack")
+    return soundtrack
+
+
+def _finish(out: Path, state: Data, real: bool, budget: Budget) -> None:
+    treatment = Treatment.model_validate(state["treatment"])
+    request = CinematicRequest.model_validate(state["request"])
+    picks = {int(key): int(value) for key, value in state["take_picks"].items()}
+    work = out / "finish"
+    work.mkdir(parents=True, exist_ok=True)
+    seconds = float(request.duration)
+    try:
+        soundtrack = _soundtrack(out, state, real, budget, treatment, request)
+    except (CinematicError, BudgetExhausted):
+        _write_cost(out, state, budget, real)
+        raise
     state["upscale"] = _upscale_note(real)
     outputs = {
         "master.mp4": ((1920, 1080), request.letterbox, 1.0),
@@ -853,93 +951,78 @@ def _finish(out: Path, state: dict, real: bool, budget: Budget) -> None:
                     "continuity": shot.continuity, "speed_ramp": shot.speed_ramp,
                     "focal": [shot.focal_x, shot.focal_y], "motion_score": take["motion_score"],
                 })
-        media.assemble(pieces, mix, out / name, seconds)
+        media.assemble(pieces, soundtrack, out / name, seconds)
     if request.burn_captions:
         media.burn_captions(out)
     state["decisions"] = decisions
     _write_measurements(out, state, real, budget)
-    state["delivery"] = {name:digest(out / name) for name in _files(out)
-                         if name.endswith((".mp4",".vtt",".srt")) or name in ("quality_report.json","timeline.json","edit.json")}
-    for name in sound_log["stems"]:
+    artifacts = [*outputs, "quality_report.json", "timeline.json", "edit.json"]
+    if request.voiceover:
+        artifacts.extend(["captions.srt", "captions.vtt"])
+    if request.burn_captions:
+        artifacts.append("captioned.mp4")
+    state["delivery"] = {name: digest(out / name) for name in artifacts}
+    for name in state["music"]["stems"]:
         state["delivery"][f"finish/{name}"] = digest(work/name)
     _write_cost(out, state, budget, real)
     _save(out, state, budget, "final_review")
 
 
-def _music(work: Path, state: dict, real: bool, budget: Budget, treatment: Treatment):
+def _music(work: Path, state: Data, real: bool, budget: Budget, treatment: Treatment) -> tuple[Path | None, Data]:
     note = {"music_generator": None, "music_fallback": "bundled CC0 library"}
     if not real:
         note["music_fallback"] = "simulation uses the bundled CC0 library; a music model is not called"
         return None, note
     if not settings.CINEMATIC_MUSIC_MODEL:
         return None, note
-    from .providers import choose_music_model, client, generate_score, list_model_names
-    try:
-        gemini = client(settings.PROMO_GEMINI_LOCATION)
-        model = choose_music_model(list_model_names(gemini))
-    except Exception as exc:
-        note["music_fallback"] = f"model list failed ({type(exc).__name__}); using the CC0 library"
+    from vidgen.model_registry import audio_issue
+
+    from .providers import generate_score
+
+    if issue := audio_issue("audio_music"):
+        if state.get("audio_sources", {}).get("lyria"):
+            raise CinematicError(f"{issue}. Reconcile the existing score before changing strategy.")
+        note["music_fallback"] = f"{issue}. Using the bundled CC0 library."
         return None, note
-    if not model:
-        note["music_fallback"] = "no Lyria model configured or listed; using the CC0 library"
-        return None, note
-    dest = work / "lyria-score.wav"
-    prompt = (
-        f"Original instrumental score at {treatment.sound_plan.bpm:g} BPM. No vocals. "
-        "Do not quote or imitate an existing song. Follow this tempo map: "
-        + treatment.sound_plan.model_dump_json()
+    prompt = SCORE_PROMPT.read_text().format(plan=treatment.sound_plan.model_dump_json())
+    intent = AudioIntent(
+        provider="lyria", model=settings.CINEMATIC_MUSIC_MODEL.strip(),
+        project=settings.GOOGLE_CLOUD_PROJECT, region=settings.GOOGLE_CLOUD_LOCATION,
+        version=SCORE_PROMPT.name, input_hash=fingerprint(prompt), units=1,
     )
-    try:
-        generate_score(gemini, budget, model, prompt, dest)
-    except Exception as exc:
-        note["music_fallback"] = f"music model failed ({type(exc).__name__}); using the CC0 library"
-        return None, note
-    note["music_generator"] = model
-    note["music_fallback"] = None
-    return dest, note
+    path = acquire_audio(work.parent, state, budget, intent,
+                         lambda: generate_score(intent.model, intent.region, prompt))
+    return path, {"music_generator": intent.model, "music_fallback": None}
 
 
-def _voice(work: Path, state: dict, real: bool, budget: Budget, request: CinematicRequest):
+def _voice(work: Path, state: Data, real: bool, budget: Budget, request: CinematicRequest) -> Path:
     from vidgen.utils.audio import local_line
 
-    from .schema import first_sentence
-    line = first_sentence(request.story) + "."
-    if len(line.split()) > max(3, int(request.duration * 2)):
-        raise CinematicError("narration exceeds the available speech window")
-    dest = work / "voice.wav"
+    line = _narration(request)
     if real:
-        try:
-            from google.cloud import texttospeech
+        from vidgen.model_registry import audio_issue
 
-            from vidgen.utils.retry import call_with_retry
+        from .providers import generate_voice
 
-            name = settings.TTS_VOICE
-
-            def _speak():
-                client = texttospeech.TextToSpeechClient()
-                return client.synthesize_speech(
-                    input=texttospeech.SynthesisInput(text=line),
-                    voice=texttospeech.VoiceSelectionParams(language_code="en-US", name=name),
-                    audio_config=texttospeech.AudioConfig(
-                        audio_encoding=texttospeech.AudioEncoding.LINEAR16, sample_rate_hertz=48000,
-                    ),
-                )
-
-            response = call_with_retry(
-                _speak, "tts", name, "cinematic/voice", max_attempts=2,
-                before_attempt=lambda: budget.reserve("tts", "cinematic/voice", max(1, len(line))),
-            )
-            dest.write_bytes(response.audio_content)
-            state["voice"] = {"source": name, "style": settings.PROMO_STYLE_DIRECTION, "line": line}
-            return dest
-        except Exception as exc:
-            raise CinematicError("required cloud voice unavailable") from exc
+        if issue := audio_issue("speech"):
+            raise CinematicError(issue)
+        voice, language = settings.TTS_VOICE, settings.TTS_LANGUAGE
+        intent = AudioIntent(
+            provider="tts", model=voice, region="global", project=settings.GOOGLE_CLOUD_PROJECT,
+            version=SPEECH_VERSION, input_hash=fingerprint([line, language, "LINEAR16", 48000]),
+            units=len(line),
+        )
+        dest = acquire_audio(work.parent, state, budget, intent,
+                             lambda: generate_voice(voice, language, line))
+        state["voice"] = {"source": voice, "language": language, "line": line}
+        return dest
+    dest = work / "voice.wav"
     local_line(line, dest, "en-US", profile_id=1)
     state["voice"] = {"source": "local_espeak", "style": settings.PROMO_STYLE_DIRECTION, "line": line}
     return dest
 
 
-def _upscale_note(real: bool) -> dict:
+def _upscale_note(real: bool) -> Data:
     if not real or not settings.CINEMATIC_UPSCALE_MODEL:
         return {"applied": False, "reason": "upscale not requested"}
     from .providers import choose_upscale_model, client, list_model_names
@@ -956,20 +1039,17 @@ def _upscale_note(real: bool) -> dict:
     }
 
 
-def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> None:
+def _write_measurements(out: Path, state: Data, real: bool, budget: Budget) -> None:
     master = out / "master.mp4"
     measured = media.measure_master(master)
     opening = media.span_measurement(master, 0, 3, out / "finish" / "span-open.mp4")
     closing_start = max(0.0, measured["duration_sec"] - 3)
     closing = media.span_measurement(master, closing_start, 3, out / "finish" / "span-close.mp4")
-    from vidgen.utils.media import temporal_faults
+    from vidgen.utils.media import probe, temporal_faults
     failures = temporal_faults(master)
     if abs(measured["duration_sec"] - state["request"]["duration"]) > 0.25:
         failures.append(f"duration {measured['duration_sec']}s is outside 0.25s of {state['request']['duration']}s")
-    if abs(measured["audio_loudness_lufs"] + 14) > 1:
-        failures.append(f"integrated loudness {measured['audio_loudness_lufs']} LUFS is outside -14 +/- 1")
-    if measured["audio_true_peak_dbtp"] >= -1:
-        failures.append(f"true peak {measured['audio_true_peak_dbtp']} dBTP is not below -1")
+    failures.extend(media.AudioLevels.model_validate(measured).failures())
     for row in state["decisions"]:
         length = round(row["window_end"] - row["window_start"], 3)
         if length < 1.5 - 0.05 or length > 4.0 + 0.05:
@@ -993,6 +1073,7 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
         "release_eligible": False,
         "technical_failures": failures,
         "master": measured,
+        "aac_checks": state["music"]["aac_checks"],
         "letterbox": bool(state["request"]["letterbox"]),
         "frame_interpolation": "not applied; source clips are already 24 fps",
         "stabilization": "not applied, warp remains unverified",
@@ -1015,17 +1096,19 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
         if name == "captioned.mp4" and not state["request"].get("burn_captions"):
             continue
         path = out / name
-        info = media.probe(str(path))
+        info = probe(str(path))
         failures.extend(f"{name} {problem}" for problem in temporal_faults(path))
         if ((info["width"], info["height"]) != expected or info["channels"] != 2
             or info["fps"] != 24 or abs(info["video_duration"] - state["request"]["duration"]) > .1
             or abs(info["audio_duration"] - info["video_duration"]) > .1):
             failures.append(f"{name} stream mismatch")
-        variants[name] = dict(**info, sha256=digest(path))
+        levels = media.measure_audio(path)
+        failures.extend(f"{name} {problem}" for problem in levels.failures())
+        variants[name] = dict(**info, **levels.model_dump(), sha256=digest(path))
     quality["variants"] = variants
     if real and not failures:
-        from .providers import client
         from .intelligence.review import review_cut
+        from .providers import client
         reviews = review_cut(master, state, client(settings.PROMO_GEMINI_LOCATION), budget)
         quality["reviews"] = reviews
         if reviews and all(r["approval_decision"] for r in reviews):
@@ -1049,7 +1132,7 @@ def _write_measurements(out: Path, state: dict, real: bool, budget: Budget) -> N
     (out / "qa_report.md").write_text(_qa(state, quality, real), encoding="utf-8")
 
 
-def _qa(state: dict, quality: dict, real: bool) -> str:
+def _qa(state: Data, quality: Data, real: bool) -> str:
     ranked = sorted(state["decisions"], key=lambda row: (row["motion_score"], row["index"]))
     opening, closing = quality["opening_3s"], quality["closing_3s"]
     master = quality["master"]
@@ -1086,18 +1169,18 @@ def _qa(state: dict, quality: dict, real: bool) -> str:
     return "\n".join(lines)
 
 
-def _set_picks(out: Path, state: dict, field: str, picks: dict[int, int], downstream: str) -> None:
+def _set_picks(out: Path, state: Data, field: str, picks: dict[int, int], downstream: str) -> None:
     previous = state.get(field)
     normalized = {str(key): value for key, value in picks.items()}
     if previous is not None and {int(key): int(value) for key, value in previous.items()} != picks:
         state.pop("delivery",None)
         state["takes"] = None
         state["take_picks"] = None
-        _archive(out, downstream, "finish")
+        _archive(out, downstream)
     state[field] = normalized
 
 
-def _validate_picks(picks: dict, state: dict, kind: str) -> dict[int, int]:
+def _validate_picks(picks: dict[int, int], state: Data, kind: str) -> dict[int, int]:
     treatment = Treatment.model_validate(state["treatment"])
     chosen = {int(key): int(value) for key, value in (picks or {}).items()}
     expected = {shot.index for shot in treatment.shots}
@@ -1114,21 +1197,22 @@ def _validate_picks(picks: dict, state: dict, kind: str) -> dict[int, int]:
     return chosen
 
 
-def _chosen_take(state: dict, shot_index: int, take_index: int) -> dict:
+def _chosen_take(state: Data, shot_index: int, take_index: int) -> Data:
     for item in _shot_takes(state, shot_index):
         if int(item["index"]) == int(take_index):
             return item
     raise CinematicError(f"shot {shot_index} has no take {take_index}")
 
 
-def _shot_takes(state: dict, shot_index: int) -> list[dict]:
+def _shot_takes(state: Data, shot_index: int) -> list[Data]:
     for shot in state["takes"]:
         if int(shot["index"]) == int(shot_index):
-            return shot["takes"]
+            takes: list[Data] = shot["takes"]
+            return takes
     raise CinematicError(f"shot {shot_index} was not generated")
 
 
-def _write_cost(out: Path, state: dict, budget: Budget, real: bool) -> None:
+def _write_cost(out: Path, state: Data, budget: Budget, real: bool) -> None:
     report = budget.report()
     report.update({
         "budget_usd": state["budget_usd"],
@@ -1149,7 +1233,7 @@ def _write_cost(out: Path, state: dict, budget: Budget, real: bool) -> None:
     media.write_json(out / "cost_report.json", report)
 
 
-def _stop(out: Path, state: dict, real: bool, budget: Budget, status: str, message: str) -> dict:
+def _stop(out: Path, state: Data, real: bool, budget: Budget, status: str, message: str) -> Data:
     _save(out, state, budget)
     return {
         "status": status,
@@ -1167,7 +1251,7 @@ def _stop(out: Path, state: dict, real: bool, budget: Budget, status: str, messa
     }
 
 
-def _files(out: Path) -> dict:
+def _files(out: Path) -> dict[str, str]:
     names = (
         "concepts.json", "concepts.md", "review_board.html", "cost_report.json",
         "treatment.json", "treatment.md", "quality_report.json", "qa_report.md",
@@ -1177,7 +1261,7 @@ def _files(out: Path) -> dict:
     return {name: str(out / name) for name in names if (out / name).is_file()}
 
 
-def _save(out: Path, state: dict, budget: Budget | None = None, stage: str = "checkpoint") -> None:
+def _save(out: Path, state: Data, budget: Budget | None = None, stage: str = "checkpoint") -> None:
     if budget is not None:
         state["budget_events"] = list(budget.events)
     if state.get("treatment"):

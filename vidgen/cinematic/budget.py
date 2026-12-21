@@ -130,12 +130,16 @@ class Budget:
     def checkpoint(self, name:str, **fields:Any) -> None:
         def update() -> None:
             event = next(e for e in reversed(self.events) if e["operation"] == name)
-            allowed = {"reserved": {"retryable", "polling", "completed", "unknown"},
+            allowed = {"reserved": {"retryable", "polling", "received", "completed", "unknown"},
+                       "received": {"completed", "failed"},
                        "polling": {"completed", "failed", "polling"}, "completed": {"completed"}}
             if fields.get("status", event["status"]) not in allowed.get(event["status"], set()):
                 raise BudgetExhausted("invalid operation transition")
-            if {"provider","units","attempt_id","exposure","reserved_usd","operation"} & fields.keys():
+            if {"provider","units","attempt_id","exposure","reserved_usd","operation","fingerprint"} & fields.keys():
                 raise BudgetExhausted("immutable reservation fields")
+            for field in ("model", "prompt_version", "sha256", "operation_id"):
+                if field in fields and field in event and fields[field] != event[field]:
+                    raise BudgetExhausted("immutable operation evidence")
             event.update(fields, updated=time.time())
         self._change(update)
 
@@ -143,13 +147,15 @@ class Budget:
     def total(self) -> Decimal:
         return sum(self.costs.values(), Decimal(0))
 
-    def reserve(self, provider: str, operation: str, units: int = 1) -> None:
+    def reserve(self, provider: str, operation: str, units: int = 1, *,
+                model: str | None = None, prompt_version: str | None = None) -> None:
         self.check_active()
         if not operation or type(units) is not int or units <= 0:
             raise ValueError("positive units and a named operation are required")
-        self._change(lambda: self._reserve(provider, operation, units))
+        self._change(lambda: self._reserve(provider, operation, units, model, prompt_version))
 
-    def _reserve(self, provider:str, operation:str, units:int) -> None:
+    def _reserve(self, provider: str, operation: str, units: int,
+                 model: str | None, prompt_version: str | None) -> None:
         if self.storage or self.journal:
             prior = next((e for e in reversed(self.events) if e["operation"] == operation), None)
             if prior and prior.get("status") != "retryable":
@@ -175,6 +181,10 @@ class Budget:
             exposure=str(amount), fingerprint=hashlib.sha256(operation.encode()).hexdigest(),
             rate_usd_per_unit=float(unit_rate), reserved_usd=float(amount),
         ))
+        if model is not None:
+            self.events[-1]["model"] = model
+        if prompt_version is not None:
+            self.events[-1]["prompt_version"] = prompt_version
 
     def estimate_cost(self, provider: str, units: int = 1) -> Decimal:
         rates: dict[str, str | Decimal] = dict(gemini=settings.PROMO_GEMINI_MAX_USD, imagen=settings.PROMO_IMAGE_USD,
@@ -224,7 +234,7 @@ class Budget:
                        for name, count in self.calls.items()},
             exposure_usd={key: float(sum(Decimal(str(e.get("exposure", e["reserved_usd"]))) for e in self.events
                                           if e["status"] in states))
-                          for key, states in {"uncertain": {"reserved", "unknown"}, "committed": {"polling", "completed", "failed"},
+                          for key, states in {"uncertain": {"reserved", "unknown"}, "committed": {"polling", "received", "completed", "failed"},
                                               "retryable": {"retryable"}}.items()},
             attempts=self.events, skipped=self.denials,
         )

@@ -20,10 +20,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vidgen.cinematic.pipeline import generate, _write_take_provenance
-from vidgen.cinematic.schema import validate_request
-from vidgen.config import settings
 from vidgen.cinematic.budget import Budget, BudgetExhausted
+from vidgen.cinematic.pipeline import generate
+from vidgen.config import settings
 
 # Standard test request — a real CinematicRequest for the LAMLAB story
 REQUEST = {
@@ -213,7 +212,7 @@ def test_production_mode_rejects_simulated_takes(tmp_path, monkeypatch):
     in production mode must NOT classify it as 'veo' footage.
     It must remove the untrusted file and attempt regeneration.
     """
-    from vidgen.cinematic.pipeline import _write_take_provenance, _read_take_provenance
+    from vidgen.cinematic.pipeline import _read_take_provenance
 
     # First: run simulation to create simulated takes
     generate(REQUEST, tmp_path, simulation=True)
@@ -245,7 +244,7 @@ def test_simulated_takes_cannot_enter_production_finish(tmp_path, monkeypatch):
     In production mode, if a take file has 'simulated' provenance,
     it must be deleted (not used) during the take generation loop.
     """
-    from vidgen.cinematic.pipeline import _write_take_provenance, _read_take_provenance
+    from vidgen.cinematic.pipeline import _read_take_provenance, _write_take_provenance
 
     # Create a fake simulated take
     takes_dir = tmp_path / "takes"
@@ -318,7 +317,7 @@ def test_changing_concept_selection_invalidates_downstream(stage2):
     assert state_before.get("treatment") is not None
 
     # Select a different concept
-    result = generate(REQUEST, out, simulation=True, concept=2)
+    generate(REQUEST, out, simulation=True, concept=2)
     state_after = json.loads((out / "job_state.json").read_text())
     assert state_after["selected_concept"] == 2
     # Treatment must be regenerated (not the concept-1 treatment)
@@ -402,3 +401,48 @@ def test_take_ranking_uses_ai_evaluation_when_present(stage3):
                     f"shot {shot_row['index']} take {t['index']} has critical defects "
                     "but was ranked top"
                 )
+
+
+def test_encoded_soundtrack_verified_on_every_canvas(finished_film: Path) -> None:
+    from vidgen.cinematic.media import AudioLevels
+    from vidgen.utils.evidence import digest
+
+    quality = json.loads((finished_film / "quality_report.json").read_text())
+    state = json.loads((finished_film / "job_state.json").read_text())
+    assert state["music"]["mix_files"]["mix.m4a"] == digest(finished_film / "finish/mix.m4a")
+    assert quality["aac_checks"] == state["music"]["aac_checks"]
+    for row in [quality["aac_checks"][-1], quality["master"], *quality["variants"].values()]:
+        assert not AudioLevels.model_validate(row).failures()
+
+
+def test_soundtrack_resume_after_interrupted_render(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Crash at the first picture encode, then verify the soundtrack before reuse."""
+    from vidgen.cinematic import media, pipeline
+    from vidgen.cinematic.journal import Journal
+    from vidgen.utils.evidence import digest
+
+    brief = {"story": "A blue cup catches the light.", "duration": 5, "tone": "quiet", "stems": True}
+    journal = Journal(tmp_path)
+    monkeypatch.setattr(media, "render_piece", MagicMock(side_effect=KeyboardInterrupt))
+
+    def interrupt() -> None:
+        with pytest.raises(KeyboardInterrupt):
+            pipeline.generate(brief, tmp_path, simulation=True, autonomous=True)
+
+    interrupt()
+    saved = journal.load()
+    assert saved and saved["music"]["aac_checks"]
+    assert journal.inspect()["events"][-1]["stage"] == "soundtrack"
+    assert not (tmp_path / "master.mp4").exists()
+    mix = tmp_path / "finish/mix.m4a"
+    assert digest(mix) == saved["music"]["mix_files"]["mix.m4a"]
+    with monkeypatch.context() as guard:
+        guard.setattr(pipeline, "_music", MagicMock(side_effect=AssertionError("repeated music")))
+        guard.setattr(media, "build_soundtrack", MagicMock(side_effect=AssertionError("repeated mix")))
+        guard.setattr(media, "simulate_take", MagicMock(side_effect=AssertionError("repeated take")))
+        interrupt()
+    stem = tmp_path / "finish" / saved["music"]["stems"][0]
+    stem.write_bytes(b"corrupt stem")
+    interrupt()
+    assert digest(stem) == saved["music"]["mix_files"][stem.name]
+    assert sum(e["stage"] == "soundtrack" for e in journal.inspect()["events"]) == 2
