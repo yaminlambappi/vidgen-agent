@@ -527,7 +527,7 @@ class TreatmentWriter:
         design = direction or {}
         sound = sound_plan_for(duration,bible.brand_profile.personality.tone_of_voice)
         slots = allocate_shots(duration,sound.bpm,design.get("pace",3.2))
-        version = Path(__file__).parents[1] / "prompts/treatment-v1.txt"
+        version = Path(__file__).parents[1] / "prompts/treatment-v2.txt"
         prompt = version.read_text() + json.dumps({
             "story":story,"direction":design,"bible":bible.model_dump(exclude={"assets"}),
             "concept":concept.model_dump(),"sound_sections":[s.model_dump() for s in sound.sections],

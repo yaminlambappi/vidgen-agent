@@ -1,5 +1,13 @@
 # VidGen Production Continuation Ledger
 
+## 2026-12-21 · Gemini treatment timeout recovery
+
+User-provided Cloud Shell evidence for `out/lamlab-promo-45s-retry` shows the production failed with `httpx.ReadTimeout` during Gemini treatment planning, before any Veo call. The owner ledger now contains two $25 infrastructure reservations, three completed $0.15 Gemini reservations and two still-reserved $0.15 Gemini operations: $50.75 total reserved exposure, not confirmed billing. The failed production checkpoint recorded $50.60 before its latest pending Gemini reservation.
+
+The cinematic Gemini client previously had a fixed 120-second HTTP timeout. It now uses `CINEMATIC_GEMINI_TIMEOUT_SECONDS` (default 600), while retaining a single transport attempt. Treatment generation uses versioned, more concise `treatment-v2.txt`; its distinct operation fingerprint allows resuming the saved production without resubmitting the timed-out `treatment-v1` request. The old reservation remains in the shared ledger. `python3 -m pytest -q tests/test_studio.py tests/test_cinematic.py` passed (38 tests; one Python 3.10 support warning). No live calls were made for this code change.
+
+Next action: pull the fix in Cloud Shell, set `CINEMATIC_GEMINI_TIMEOUT_SECONDS=600`, and resume `out/lamlab-promo-45s-retry` with the same owner run ID and $250 cap. Do not start a fresh production or use a new owner ID; the saved job contains completed planning work and the existing shared ledger accounts for prior reservations. At the previous $187.27 full-plan estimate, adding all $50.75 already reserved totals about $238.02, leaving limited headroom; actual billing may differ.
+
 ## 2026-12-21 · Shared owner infrastructure reservation fix
 
 User-provided Cloud Shell evidence for owner run `lamlab-video-2026-12-21` showed an interrupted 45-second live attempt and a second blocked attempt. The first production remained `running` after Ctrl-C. Its shared ledger recorded a $25 infrastructure reservation, one completed Gemini reservation of $0.15, and one still-reserved Gemini operation of $0.15. The second production was `BLOCKED` with `BudgetExhausted` before it submitted another generation request. No Veo reservation or video output was recorded. Actual billing for the interrupted request remains unverified.

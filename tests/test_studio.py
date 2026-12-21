@@ -262,7 +262,25 @@ def test_treatment_schema_repair_keeps_timing_and_budget(tmp_path):
     result=writer(bible,bible.selected_concept,duration=5,client=client,budget=budget)
     assert result.source=="gemini" and result.shots==expected.shots
     assert budget.calls["gemini"]==2
-    assert all(e["prompt_version"]=="treatment-v1.txt" and e["status"]=="completed" for e in budget.events)
+    assert all(e["prompt_version"]=="treatment-v2.txt" and e["status"]=="completed" for e in budget.events)
+
+
+def test_cinematic_gemini_timeout_is_configurable(monkeypatch):
+    from vidgen.cinematic.providers import client
+
+    captured = {}
+
+    def fake_client(**kwargs):
+        captured.update(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr(settings, "CINEMATIC_GEMINI_TIMEOUT_SECONDS", 600)
+    monkeypatch.setattr("google.genai.Client", fake_client)
+    client("global")
+
+    http_options = captured["http_options"]
+    assert http_options.timeout == 600_000
+    assert http_options.retry_options.attempts == 1
 
 
 def test_release_eligible_requires_observed_review(tmp_path, monkeypatch):

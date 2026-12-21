@@ -70,7 +70,10 @@ Offline simulations need no cloud credentials. For live configuration, start wit
 ```bash
 GOOGLE_CLOUD_PROJECT=your-project-id
 GCS_BUCKET=your-bucket
+CINEMATIC_GEMINI_TIMEOUT_SECONDS=600
 ```
+
+The cinematic Gemini request timeout defaults to 600 seconds. A timeout does not prove a provider request was unaccepted; its reserved exposure remains recorded for reconciliation.
 
 ## Development
 

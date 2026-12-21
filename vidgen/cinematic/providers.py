@@ -27,7 +27,10 @@ def client(location: str) -> Client:
 
     return genai.Client(
         vertexai=True, project=settings.GOOGLE_CLOUD_PROJECT, location=location,
-        http_options=types.HttpOptions(timeout=120_000, retry_options=types.HttpRetryOptions(attempts=1)),
+        http_options=types.HttpOptions(
+            timeout=settings.CINEMATIC_GEMINI_TIMEOUT_SECONDS * 1000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
     )
 
 
